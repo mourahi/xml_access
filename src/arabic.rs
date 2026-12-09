@@ -146,32 +146,60 @@ fn shape_run(text: &str) -> String {
     }
     // Ordre visuel : de droite à gauche
     out.reverse();
+    // Les parenthèses s'affichent en miroir dans un contexte RTL
+    for c in &mut out {
+        if is_bracket(*c) {
+            *c = match *c {
+                '(' => ')',
+                ')' => '(',
+                '[' => ']',
+                ']' => '[',
+                '{' => '}',
+                '}' => '{',
+                other => other,
+            };
+        }
+    }
     out.into_iter().collect()
 }
 
 /// Prépare une chaîne contenant de l'arabe pour l'affichage dans egui :
 /// lettres connectées (formes de présentation) et segments arabes inversés.
 /// Les segments non arabes (latin, chiffres) restent en ordre normal.
+/// Parenthèses / crochets : à lier au segment arabe (miroir en RTL)
+fn is_bracket(c: char) -> bool {
+    matches!(c, '(' | ')' | '[' | ']' | '{' | '}')
+}
+
 pub fn shaped(s: &str) -> String {
     if !has_arabic(s) {
+        return s.to_string();
+    }
+    // Déjà mis en forme (formes de présentation présentes) : ne rien refaire,
+    // l'opération doit être idempotente.
+    if s
+        .chars()
+        .any(|c| matches!(c as u32, 0xFB50..=0xFDFF | 0xFE70..=0xFEFF))
+    {
         return s.to_string();
     }
     // Découpage en segments : arabe / autre. Les espaces restent attachées
     // au segment précédent.
     let mut segs: Vec<(bool, String)> = Vec::new(); // (contient de l'arabe, texte)
-    for c in s.chars() {
-        let ar = is_arabic_char(c) && c != ' ';
-        match segs.last_mut() {
-            Some((was_ar, txt)) if *was_ar == ar => txt.push(c),
-            _ => segs.push((ar, c.to_string())),
-        }
-    }
     // Direction de base : celle du premier caractère fort
     let base_rtl = s
         .chars()
         .find(|c| is_arabic_char(*c) || c.is_ascii_alphabetic())
         .map(is_arabic_char)
         .unwrap_or(false);
+    for c in s.chars() {
+        // En base RTL, les parenthèses appartiennent au segment arabe (miroir)
+        let ar = (is_arabic_char(c) && c != ' ') || (base_rtl && is_bracket(c));
+        match segs.last_mut() {
+            Some((was_ar, txt)) if *was_ar == ar => txt.push(c),
+            _ => segs.push((ar, c.to_string())),
+        }
+    }
     if base_rtl {
         segs.reverse();
     }
@@ -228,4 +256,17 @@ mod tests {
         assert_eq!(shaped(""), "");
         assert_eq!(shaped("École élémentaire"), "École élémentaire");
     }
+}
+
+#[test]
+fn idempotent_et_parentheses() {
+    let s = "آسفي (البابية)";
+    let once = shaped(s);
+    // Idempotent : remettre en forme un texte déjà formé ne le change pas
+    assert_eq!(shaped(&once), once, "shaped doit être idempotent : {once:?}");
+    // Les parenthèses collent au mot : pas d'espace entre « ( » et le mot
+    let once_nospace: String = once.chars().filter(|c| !c.is_whitespace()).collect();
+    let left = once_nospace.chars().next().unwrap();
+    assert!(left == '(' || left == ')' || left == '\u{FE93}', "{once:?}");
+    assert!(!once_nospace.contains("(\u{FE8D}"), "parenthèse collée attendue : {once:?}");
 }
