@@ -1,5 +1,5 @@
 use rusqlite::{types::Value as SqlValue, Connection};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Résultat de requête affichable : colonnes + lignes (valeurs en texte).
@@ -155,4 +155,25 @@ pub fn value_to_string(v: &SqlValue) -> String {
 
 pub fn ms(t0: Instant) -> f64 {
     t0.elapsed().as_secs_f64() * 1000.0
+}
+
+// ---------------- Dernière base ouverte (persistance légère) ----------------
+
+
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("massar_xml"))
+}
+
+
+pub(crate) fn last_db_path() -> Option<PathBuf> {
+    let p = config_dir()?.join("last_db.txt");
+    std::fs::read_to_string(p).ok().map(PathBuf::from)
+}
+
+
+pub(crate) fn save_last_db(path: &Path) {
+    if let Some(dir) = config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("last_db.txt"), path.to_string_lossy().as_bytes());
+    }
 }

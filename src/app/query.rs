@@ -1,0 +1,402 @@
+//! Logique de la requête visuelle (canevas style Access) : structures du
+//! modèle, génération du SQL, critères de la grille et liaisons automatiques.
+use eframe::egui;
+use crate::db::quote_ident;
+use crate::app::App;
+use super::Filter;
+
+
+
+/// Table posée sur le canevas de la requête visuelle
+#[derive(Clone)]
+pub(crate) struct CvTable {
+    pub(crate) name: String,
+    pub(crate) pos: egui::Vec2,
+    pub(crate) cols: Vec<String>,
+    pub(crate) checked: Vec<bool>,
+}
+
+
+/// Type de liaison, comme dans MS Access (propriétés de la liaison)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinKind {
+    /// 1 — Uniquement les lignes où les champs joints sont égaux (par défaut)
+    Interne,
+    /// 2 — Tous les enregistrements de gauche + les correspondances de droite
+    Gauche,
+    /// 3 — Tous les enregistrements de droite + les correspondances de gauche
+    Droite,
+}
+
+
+impl JoinKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            JoinKind::Interne => "Correspondances uniquement",
+            JoinKind::Gauche => "Tous de gauche + correspondances",
+            JoinKind::Droite => "Tous de droite + correspondances",
+        }
+    }
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            JoinKind::Interne => "INNER JOIN",
+            JoinKind::Gauche => "LEFT JOIN",
+            JoinKind::Droite => "RIGHT JOIN",
+        }
+    }
+    pub(crate) const ALL: [JoinKind; 3] = [JoinKind::Interne, JoinKind::Gauche, JoinKind::Droite];
+}
+
+
+/// Liaison (jointure) entre deux colonnes de deux tables
+#[derive(Clone, PartialEq)]
+pub(crate) struct CvJoin {
+    pub(crate) a: (String, String),
+    pub(crate) b: (String, String),
+    pub(crate) kind: JoinKind,
+}
+
+#[derive(Clone)]
+pub(crate) struct TablePayload(pub String);
+
+#[derive(Clone)]
+pub(crate) struct JoinPayload {
+    pub table: String,
+    pub col: String,
+}
+
+impl App {
+    pub(crate) fn build_visual_sql(&self) -> String {
+        if self.canvas.is_empty() {
+            return String::new();
+        }
+        let q = quote_ident;
+
+        // SELECT : colonnes cochées sur chaque boîte
+        let mut sels = Vec::new();
+        for t in &self.canvas {
+            for (c, on) in t.cols.iter().zip(&t.checked) {
+                if *on {
+                    sels.push(format!(
+                        "{}.{} AS \"{}.{}\"",
+                        q(&t.name),
+                        q(c),
+                        t.name,
+                        c
+                    ));
+                }
+            }
+        }
+        let select = if sels.is_empty() {
+            format!("{}.*", q(&self.canvas[0].name))
+        } else {
+            sels.join(", ")
+        };
+        let mut sql = format!("SELECT {select}\nFROM {}", q(&self.canvas[0].name));
+
+        // JOINs : on part de la 1re table et on attache les tables reliées
+        let mut included: Vec<String> = vec![self.canvas[0].name.clone()];
+        let mut rest: Vec<usize> = (1..self.canvas.len()).collect();
+        while !rest.is_empty() {
+            let mut pick: Option<(usize, String, JoinKind)> = None;
+            for (ri, &ti) in rest.iter().enumerate() {
+                let t = &self.canvas[ti];
+                for j in &self.joins {
+                    let cond = if j.a.0 == t.name && included.contains(&j.b.0) {
+                        Some(format!(
+                            "{}.{} = {}.{}",
+                            q(&t.name),
+                            q(&j.a.1),
+                            q(&j.b.0),
+                            q(&j.b.1)
+                        ))
+                    } else if j.b.0 == t.name && included.contains(&j.a.0) {
+                        Some(format!(
+                            "{}.{} = {}.{}",
+                            q(&t.name),
+                            q(&j.b.1),
+                            q(&j.a.0),
+                            q(&j.a.1)
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(cd) = cond {
+                        pick = Some((ri, cd, j.kind));
+                        break;
+                    }
+                }
+                if pick.is_some() {
+                    break;
+                }
+            }
+            match pick {
+                Some((ri, cond, kind)) => {
+                    let t = &self.canvas[rest.remove(ri)];
+                    included.push(t.name.clone());
+                    sql.push_str(&format!(
+                        "\n{} {} ON {}",
+                        kind.sql(),
+                        q(&t.name),
+                        cond
+                    ));
+                }
+                None => break,
+            }
+        }
+        // Tables non reliées : produit cartésien
+        for ti in rest {
+            sql.push_str(&format!("\nCROSS JOIN {}", q(&self.canvas[ti].name)));
+        }
+
+        // WHERE
+        let mut conds = Vec::new();
+        for f in &self.vq_filters {
+            if !f.col.contains('.') {
+                continue;
+            }
+            let (tn, cn) = split_qualified(&f.col);
+            let c = format!("{}.{}", q(&tn), q(&cn));
+            let num = f.val.trim().parse::<f64>().is_ok() && !f.val.trim().is_empty();
+            let lit = if num {
+                f.val.trim().to_string()
+            } else {
+                format!("'{}'", f.val.trim().replace('\'', "''"))
+            };
+            match f.op.as_str() {
+                "=" => conds.push(format!("{c} = {lit}")),
+                "≠" => conds.push(format!("{c} != {lit}")),
+                ">" => conds.push(format!("{c} > {lit}")),
+                "<" => conds.push(format!("{c} < {lit}")),
+                "≥" => conds.push(format!("{c} >= {lit}")),
+                "≤" => conds.push(format!("{c} <= {lit}")),
+                "contient" => conds.push(format!(
+                    "{c} LIKE '%{}%' ESCAPE '\\'",
+                    escape_like(f.val.trim())
+                )),
+                "commence par" => conds.push(format!(
+                    "{c} LIKE '{}%' ESCAPE '\\'",
+                    escape_like(f.val.trim())
+                )),
+                "se termine par" => conds.push(format!(
+                    "{c} LIKE '%{}' ESCAPE '\\'",
+                    escape_like(f.val.trim())
+                )),
+                "est vide" => conds.push(format!("({c} IS NULL OR {c} = '')")),
+                "n'est pas vide" => conds.push(format!("({c} IS NOT NULL AND {c} != '')")),
+                _ => {}
+            }
+        }
+        if !conds.is_empty() {
+            sql.push_str(&format!("\nWHERE {}", conds.join("\n  AND ")));
+        }
+
+        // ORDER BY
+        if let Some(col) = &self.vq_order {
+            if col.contains('.') {
+                let (tn, cn) = split_qualified(col);
+                sql.push_str(&format!(
+                    "\nORDER BY {}.{} {}",
+                    q(&tn),
+                    q(&cn),
+                    if self.vq_asc { "ASC" } else { "DESC" }
+                ));
+            }
+        }
+        sql.push_str(&format!("\nLIMIT {}", self.vq_limit.max(1)));
+        sql
+    }
+
+    pub(crate) fn sync_criteria(&mut self) {
+        let keys: Vec<String> = self.vq_crit.keys().cloned().collect();
+        for key in keys {
+            let txt = self.vq_crit.get(&key).cloned().unwrap_or_default();
+            match parse_criteria(&txt) {
+                Some((op, val)) => {
+                    if let Some(f) = self.vq_filters.iter_mut().find(|f| f.col == key) {
+                        f.op = op;
+                        f.val = val;
+                    } else {
+                        self.vq_filters.push(Filter { col: key, op, val });
+                    }
+                }
+                None => {
+                    self.vq_filters.retain(|f| f.col != key);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn run_visual(&mut self) {
+        if self.canvas.is_empty() {
+            self.status = "Glissez au moins une table dans le canevas.".into();
+            return;
+        }
+        self.vq_sql = self.build_visual_sql();
+        if let Some(db) = &self.db {
+            let r = db.run_sql(&self.vq_sql, self.vq_limit.max(1));
+            self.vq_res = Some(r);
+        }
+    }
+
+    pub(crate) fn add_table_to_canvas_at(&mut self, name: &str, pos: Option<egui::Vec2>) {
+        if self.canvas.iter().any(|t| t.name == name) {
+            return;
+        }
+        let Some(db) = &self.db else { return };
+        let cols = db.columns(name);
+        if cols.is_empty() {
+            self.status = format!("Table « {name} » introuvable ou vide.");
+            return;
+        }
+        let has_parent = cols.iter().any(|c| c == "_parent_id");
+        let idx = self.canvas.len();
+        let pos = pos
+            .unwrap_or(egui::vec2(16.0 + (idx % 4) as f32 * 215.0, 34.0 + (idx / 4) as f32 * 210.0));
+        self.canvas.push(CvTable {
+            name: name.to_string(),
+            pos: pos.max(egui::Vec2::ZERO).min(egui::vec2(10_000.0, 10_000.0)),
+            checked: vec![false; cols.len()],
+            cols,
+        });
+        let mut auto: Vec<String> = Vec::new();
+        if has_parent {
+            let parents: Vec<String> = self
+                .canvas
+                .iter()
+                .filter(|o| o.name != name && o.cols.iter().any(|c| c == "_id"))
+                .map(|o| o.name.clone())
+                .collect();
+            if parents.len() == 1 {
+                self.joins.push(CvJoin {
+                    a: (name.to_string(), "_parent_id".into()),
+                    b: (parents[0].clone(), "_id".into()),
+                    kind: JoinKind::Interne,
+                });
+                auto.push(format!("_parent_id → {}._id", parents[0]));
+            }
+        }
+        // Liaison automatique sur les colonnes de même nom (clés partagées
+        // comme CD_MIL, CD_COM…), sauf colonnes génériques
+        const GENERIC: [&str; 4] = ["actif", "datemodification", "space", "nom"];
+        for c in self
+            .canvas
+            .last()
+            .map(|t| t.cols.clone())
+            .unwrap_or_default()
+            .into_iter()
+        {
+            let lc = c.to_ascii_lowercase();
+            if lc.starts_with('_') || GENERIC.contains(&lc.as_str()) {
+                continue;
+            }
+            for o in &self.canvas {
+                if o.name == name {
+                    continue;
+                }
+                if let Some(oc) = o.cols.iter().find(|oc| oc.to_ascii_lowercase() == lc) {
+                    let deja = self.joins.iter().any(|j| {
+                        (j.a.0 == name && j.a.1.to_ascii_lowercase() == lc)
+                            || (j.b.0 == name && j.b.1.to_ascii_lowercase() == lc)
+                    });
+                    if !deja {
+                        self.joins.push(CvJoin {
+                            a: (name.to_string(), c.clone()),
+                            b: (o.name.clone(), oc.clone()),
+                            kind: JoinKind::Interne,
+                        });
+                        auto.push(format!("{c} ↔ {}.{}", o.name, oc));
+                    }
+                    break;
+                }
+            }
+        }
+        if auto.is_empty() {
+            self.status = format!("Table « {name} » posée sur le canevas.");
+        } else {
+            self.status = format!(
+                "Table « {name} » posée ; liaison(s) automatique(s) : {}.",
+                auto.join(", ")
+            );
+        }
+    }
+
+    pub(crate) fn add_table_to_canvas(&mut self, name: &str) {
+        self.add_table_to_canvas_at(name, None);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Divers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn split_qualified(s: &str) -> (String, String) {
+    match s.rsplit_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (String::new(), s.to_string()),
+    }
+}
+
+
+pub(crate) fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+
+pub(crate) fn parse_criteria(txt: &str) -> Option<(String, String)> {
+    let t = txt.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // Un opérateur seul sans valeur n'est pas un critère exploitable
+    if [">", "<", ">=", "<=", "<>", "!=", "=", "≥", "≤", "≠"]
+        .contains(&t)
+    {
+        return None;
+    }
+    const PREFIXES: [(&str, &str, bool); 15] = [
+        ("n'est pas vide", "n'est pas vide", false),
+        ("est vide", "est vide", false),
+        ("contient ", "contient", true),
+        ("commence par ", "commence par", true),
+        ("se termine par ", "se termine par", true),
+        (">=", "≥", true),
+        ("<=", "≤", true),
+        ("<>", "≠", true),
+        ("!=", "≠", true),
+        ("≥", "≥", true),
+        ("≤", "≤", true),
+        ("≠", "≠", true),
+        (">", ">", true),
+        ("<", "<", true),
+        ("=", "=", true),
+    ];
+    for (pfx, op, needs_val) in PREFIXES {
+        if let Some(rest) = t.strip_prefix(pfx) {
+            let v = rest.trim();
+            if needs_val && v.is_empty() {
+                continue;
+            }
+            return Some((op.to_string(), v.to_string()));
+        }
+    }
+    Some(("=".to_string(), t.to_string()))
+}
+
+
+pub(crate) fn format_criteria(op: &str, val: &str) -> String {
+    match op {
+        "est vide" | "n'est pas vide" => op.to_string(),
+        "contient" => format!("contient {val}"),
+        "commence par" => format!("commence par {val}"),
+        "se termine par" => format!("se termine par {val}"),
+        "=" => val.to_string(),
+        "≠" => format!("≠ {val}"),
+        ">" => format!("> {val}"),
+        "<" => format!("< {val}"),
+        "≥" => format!("≥ {val}"),
+        "≤" => format!("≤ {val}"),
+        other => format!("{other} {val}"),
+    }
+}
