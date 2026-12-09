@@ -59,6 +59,21 @@ impl App {
                         self.vq_view = v;
                     }
                 }
+                ui.separator();
+                let run = ui.add_enabled(
+                    !self.vq_running,
+                    egui::Button::new(egui::RichText::new("Exécuter").size(15.0))
+                        .fill(egui::Color32::from_rgb(30, 110, 70))
+                        .min_size(egui::vec2(120.0, 28.0)),
+                );
+                if run.clicked() {
+                    self.run_visual();
+                }
+                if ui.add_enabled(!self.vq_running, egui::Button::new("Exporter CSV")).clicked() {
+                    if let Some(Ok((res, _))) = &self.vq_res {
+                        export_csv(&res.cols, &res.rows);
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Vider le canevas").clicked() {
                         self.canvas.clear();
@@ -96,6 +111,8 @@ impl App {
             let mut col_rects: Vec<((String, String), egui::Rect)> = Vec::new();
             let mut removed_table: Option<String> = None;
             let mut remove_join: Option<usize> = None;
+            // changements de la ligne Regroupement à appliquer après la boucle
+            let mut group_changes: Vec<(String, String, bool)> = Vec::new();
 
             // Boîtes de tables = vraies fenêtres egui, déplaçables par leur barre de titre
             for t in &mut self.canvas {
@@ -162,6 +179,7 @@ impl App {
                                         let mut on = t.checked[i];
                                         if ui.checkbox(&mut on, "").changed() {
                                             t.checked[i] = on;
+                                            group_changes.push((t.name.clone(), c.clone(), on));
                                         }
                                         let lab = ui.add(
                                             egui::Label::new(
@@ -186,6 +204,7 @@ impl App {
                                         }
                                         if lab.clicked() {
                                             t.checked[i] = !t.checked[i];
+                                            group_changes.push((t.name.clone(), c.clone(), t.checked[i]));
                                         }
                                         lab.on_hover_cursor(egui::CursorIcon::Crosshair);
                                     });
@@ -215,6 +234,10 @@ impl App {
                 if let Some(rect) = ctx.memory(|m| m.area_rect(win_id)) {
                     t.pos = rect.min - crect.min;
                 }
+            }
+
+            for (tn, cn, on) in group_changes {
+                self.sync_col_group(&tn, &cn, on);
             }
 
             // Liaisons existantes (cliquer sur un trait pour le sélectionner)
@@ -633,15 +656,7 @@ impl App {
                                             })
                                             .unwrap_or(false);
                                         if ui.checkbox(&mut on, "").changed() {
-                                            if let Some(t) =
-                                                self.canvas.iter_mut().find(|t| t.name == *tn)
-                                            {
-                                                if let Some(i) =
-                                                    t.cols.iter().position(|cc| cc == c)
-                                                {
-                                                    t.checked[i] = on;
-                                                }
-                                            }
+                                            self.set_col_checked(tn, c, on);
                                         }
                                     }
                                     ui.end_row();
@@ -726,47 +741,14 @@ impl App {
                 });
             });
 
-            // Exécuter (visible dans la vue Visuel)
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let run = ui.add_enabled(
-                    !self.vq_running,
-                    egui::Button::new(egui::RichText::new("Exécuter").size(16.0))
-                        .fill(egui::Color32::from_rgb(30, 110, 70))
-                        .min_size(egui::vec2(140.0, 32.0)),
-                );
-                
-                if run.clicked() {
-                    self.run_visual();
-                    self.vq_view = VqView::Donnees;
-                }
-                if ui.button("Exporter CSV").clicked() {
-                    if let Some(Ok((res, _))) = &self.vq_res {
-                        export_csv(&res.cols, &res.rows);
-                    }
-                }
-            });
             } // fin vue Visuel
 
             // Vue Données : résultat de l'exécution
             if self.vq_view == VqView::Donnees {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.vq_running, egui::Button::new("Exécuter à nouveau"))
-                        .clicked()
-                    {
-                        self.run_visual();
-                    }
-                    if ui.button("Exporter CSV").clicked() {
-                        if let Some(Ok((res, _))) = &self.vq_res {
-                            export_csv(&res.cols, &res.rows);
-                        }
-                    }
-                    if let Some(Ok((_, msg))) = &self.vq_res {
-                        ui.weak(msg);
-                    }
-                });
+                if let Some(Ok((_, msg))) = &self.vq_res {
+                    ui.weak(msg);
+                }
                 ui.separator();
                 if self.vq_running {
                     ui.add_space(10.0);
@@ -792,13 +774,6 @@ impl App {
                 self.vq_sql = sql.clone();
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.vq_running, egui::Button::new("Exécuter"))
-                        .clicked()
-                    {
-                        self.run_visual();
-                        self.vq_view = VqView::Donnees;
-                    }
                     if ui.button("Copier").clicked() {
                         ui.ctx().copy_text(sql.clone());
                     }

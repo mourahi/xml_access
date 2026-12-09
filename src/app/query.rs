@@ -453,6 +453,26 @@ impl App {
                 self.status = format!("Table « {name} » posée sur le canevas.");
     }
 
+    /// Coche/décoche une colonne ; une colonne affichée est regroupée par défaut
+    pub(crate) fn set_col_checked(&mut self, table: &str, col: &str, on: bool) {
+        if let Some(t) = self.canvas.iter_mut().find(|t| t.name == table) {
+            if let Some(i) = t.cols.iter().position(|c| c == col) {
+                t.checked[i] = on;
+            }
+        }
+        self.sync_col_group(table, col, on);
+    }
+
+    /// Synchronise la ligne Regroupement avec l'état coché d'une colonne
+    pub(crate) fn sync_col_group(&mut self, table: &str, col: &str, on: bool) {
+        let key = format!("{}.{}", table, col);
+        if on {
+            self.vq_group.entry(key).or_insert_with(|| "Regroupement".into());
+        } else {
+            self.vq_group.remove(&key);
+        }
+    }
+
     pub(crate) fn add_table_to_canvas(&mut self, name: &str) {
         self.add_table_to_canvas_at(name, None);
     }
