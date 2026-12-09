@@ -37,10 +37,6 @@ struct Filter {
     val: String,
 }
 
-const OPS: [&str; 11] = [
-    "=", "≠", ">", "<", "≥", "≤", "contient", "commence par", "se termine par", "est vide",
-    "n'est pas vide",
-];
 
 /// Table posée sur le canevas de la requête visuelle
 #[derive(Clone)]
@@ -102,6 +98,7 @@ pub struct App {
     vq_sql: String,
     vq_res: Option<Result<(QResult, String), String>>,
     selected_join: Option<usize>,
+    vq_crit: std::collections::BTreeMap<String, String>,
 
     // SQL
     sql_text: String,
@@ -133,6 +130,7 @@ impl App {
             vq_sql: String::new(),
             vq_res: None,
             selected_join: None,
+            vq_crit: Default::default(),
             sql_text: String::new(),
             sql_res: None,
             sql_running_at: None,
@@ -463,6 +461,27 @@ impl App {
         sql
     }
 
+    // ---------------- Grille QBE : critères texte -> filtres ----------------
+    fn sync_criteria(&mut self) {
+        let keys: Vec<String> = self.vq_crit.keys().cloned().collect();
+        for key in keys {
+            let txt = self.vq_crit.get(&key).cloned().unwrap_or_default();
+            match parse_criteria(&txt) {
+                Some((op, val)) => {
+                    if let Some(f) = self.vq_filters.iter_mut().find(|f| f.col == key) {
+                        f.op = op;
+                        f.val = val;
+                    } else {
+                        self.vq_filters.push(Filter { col: key, op, val });
+                    }
+                }
+                None => {
+                    self.vq_filters.retain(|f| f.col != key);
+                }
+            }
+        }
+    }
+
     fn run_visual(&mut self) {
         if self.canvas.is_empty() {
             self.status = "Glissez au moins une table dans le canevas.".into();
@@ -555,6 +574,15 @@ impl eframe::App for App {
 
         self.top_panel(ctx);
         self.bottom_panel(ctx);
+
+        // Barre de titre sombre des boîtes de tables du canevas (onglet Visuel)
+        ctx.style_mut(|s| {
+            s.visuals.window_fill = if self.tab == Tab::Visuel {
+                egui::Color32::from_rgb(45, 58, 82)
+            } else {
+                egui::Color32::from_rgb(27, 32, 38)
+            };
+        });
 
         match self.tab {
             Tab::Import => {
@@ -940,44 +968,76 @@ impl App {
                     )
                     .show(ctx, |ui| {
                         // Colonnes dans une zone défilante : les grandes tables
-                        // ne débordent plus du canevas
+                        // ne débordent plus du canevas. Style Access : corps blanc,
+                        // colonnes en texte sombre, cliquer sur une colonne la
+                        // sélectionne, la faire glisser crée une liaison.
                         egui::ScrollArea::vertical()
                             .id_salt(win_id.with("cols"))
                             .max_height(200.0)
                             .show(ui, |ui| {
+                                // Ligne "*" : toutes les colonnes
+                                let all_on = t.checked.iter().all(|&b| b);
+                                let star = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("*")
+                                            .monospace()
+                                            .strong()
+                                            .color(if all_on {
+                                                egui::Color32::from_rgb(20, 20, 25)
+                                            } else {
+                                                egui::Color32::from_rgb(110, 115, 125)
+                                            })
+                                            .size(12.0),
+                                    )
+                                    .sense(egui::Sense::click())
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                                );
+                                if star.clicked() {
+                                    let v = !all_on;
+                                    t.checked.iter_mut().for_each(|b| *b = v);
+                                }
+                                let sr = star.rect;
+                                ui.painter().hline(
+                                    sr.left()..=sr.right(),
+                                    sr.bottom(),
+                                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(225, 227, 232)),
+                                );
                                 for (i, c) in t.cols.clone().into_iter().enumerate() {
-                                    let mut on = t.checked[i];
-                                    let row = ui.horizontal(|ui| {
-                                        if ui.checkbox(&mut on, "").changed() {
-                                            t.checked[i] = on;
-                                        }
-                                        let lab = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(c.clone())
-                                                    .monospace()
-                                                    .color(if t.checked[i] {
-                                                        egui::Color32::WHITE
-                                                    } else {
-                                                        egui::Color32::from_rgb(150, 155, 165)
-                                                    })
-                                                    .size(12.0),
-                                            )
-                                            .sense(egui::Sense::click_and_drag())
-                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                    let mut lab = ui.add_sized(
+                                        [ui.available_width(), 16.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(c.clone())
+                                                .monospace()
+                                                .strong()
+                                                .color(if t.checked[i] {
+                                                    egui::Color32::from_rgb(20, 20, 25)
+                                                } else {
+                                                    egui::Color32::from_rgb(110, 115, 125)
+                                                })
+                                                .size(12.0),
+                                        )
+                                        .sense(egui::Sense::click_and_drag())
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                    );
+                                    if lab.drag_started() {
+                                        egui::DragAndDrop::set_payload(
+                                            ctx,
+                                            JoinPayload { table: t.name.clone(), col: c.clone() },
                                         );
-                                        if lab.drag_started() {
-                                            egui::DragAndDrop::set_payload(
-                                                ctx,
-                                                JoinPayload { table: t.name.clone(), col: c.clone() },
-                                            );
-                                        }
-                                        if lab.clicked() {
-                                            t.checked[i] = !t.checked[i];
-                                        }
-                                        lab.on_hover_cursor(egui::CursorIcon::Crosshair);
-                                    });
+                                    }
+                                    if lab.clicked() {
+                                        t.checked[i] = !t.checked[i];
+                                    }
+                                    lab = lab.on_hover_cursor(egui::CursorIcon::Crosshair);
+                                    // fin de ligne fine, comme dans Access
+                                    let lr = lab.rect;
+                                    ui.painter().hline(
+                                        lr.left()..=lr.right(),
+                                        lr.bottom(),
+                                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(225, 227, 232)),
+                                    );
                                     // rect complet de la ligne pour les liaisons et le dépôt
-                                    col_rects.push(((t.name.clone(), c.clone()), row.response.rect));
+                                    col_rects.push(((t.name.clone(), c.clone()), lab.rect));
                                 }
                             });
                     });
@@ -1208,83 +1268,156 @@ impl App {
                 }
             }
 
-            // ---------------- Filtres ----------------
+            // ---------------- Grille de requête (style Access) ----------------
             ui.add_space(8.0);
             ui.group(|ui| {
-                ui.heading("3️⃣  Filtres (conditions ET)");
-                let options: Vec<(String, String)> = self
-                    .canvas
-                    .iter()
-                    .flat_map(|t| t.cols.iter().map(move |c| (t.name.clone(), c.clone())))
-                    .map(|(tn, c)| (format!("{tn}.{c}"), format!("{tn}.{c}")))
-                    .collect();
-                let mut remove = None;
-                for (i, f) in self.vq_filters.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt(format!("vf_col_{i}"))
-                            .selected_text(f.col.clone())
-                            .width(200.0)
-                            .show_ui(ui, |ui| {
-                                for (v, label) in &options {
-                                    ui.selectable_value(&mut f.col, v.clone(), label);
-                                }
-                            });
-                        egui::ComboBox::from_id_salt(format!("vf_op_{i}"))
-                            .selected_text(f.op.clone())
-                            .width(130.0)
-                            .show_ui(ui, |ui| {
-                                for op in OPS {
-                                    ui.selectable_value(&mut f.op, op.to_string(), op);
-                                }
-                            });
-                        let is_null_op = f.op == "est vide" || f.op == "n'est pas vide";
-                        ui.add_enabled_ui(!is_null_op, |ui| {
-                            let w = (ui.available_width() - 30.0).max(60.0);
-                            ui.add_sized(
-                                [w, 24.0],
-                                egui::TextEdit::singleline(&mut f.val).hint_text("valeur…"),
-                            );
-                        });
-                        if ui.button("×").clicked() {
-                            remove = Some(i);
+                ui.heading("Grille de requête");
+                // Champs affichés : une colonne de grille par champ
+                let mut fields: Vec<(String, String)> = Vec::new();
+                for t in &self.canvas {
+                    for (c, on) in t.cols.iter().zip(&t.checked) {
+                        if *on {
+                            fields.push((t.name.clone(), c.clone()));
                         }
-                    });
+                    }
                 }
-                if let Some(i) = remove {
-                    self.vq_filters.remove(i);
-                }
-                if ui.button("+ Ajouter un filtre").clicked() {
-                    let col = self
-                        .canvas
-                        .first()
-                        .and_then(|t| t.cols.first())
-                        .map(|c| format!("{}.{}", self.canvas[0].name, c))
-                        .unwrap_or_default();
-                    self.vq_filters
-                        .push(Filter { col, op: "=".into(), val: String::new() });
-                }
-            });
-
-            // Tri et limite
-            ui.group(|ui| {
-                ui.heading("4️⃣  Tri et limite");
-                ui.horizontal(|ui| {
-                    ui.label("Trier par :");
-                    let cur = self.vq_order.clone().unwrap_or_else(|| "—".into());
-                    egui::ComboBox::from_id_salt("vq_order")
-                        .selected_text(cur)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.vq_order, None, "—");
-                            for t in &self.canvas {
-                                for c in &t.cols {
-                                    let v = format!("{}.{}", t.name, c);
-                                    ui.selectable_value(&mut self.vq_order, Some(v.clone()), &v);
-                                }
-                            }
+                if fields.is_empty() {
+                    ui.weak("Cochez des colonnes sur les tables du canevas pour les afficher ici.");
+                } else {
+                    let mut crit_changed = false;
+                    egui::ScrollArea::both()
+                        .id_salt("qbe_grid")
+                        .show(ui, |ui| {
+                            egui::Grid::new("qbe")
+                                .spacing([14.0, 4.0])
+                                .show(ui, |ui| {
+                                    // Champ
+                                    ui.strong("Champ :");
+                                    for (_, c) in &fields {
+                                        ui.label(c.clone());
+                                    }
+                                    ui.end_row();
+                                    // Table
+                                    ui.strong("Table :");
+                                    for (tn, _) in &fields {
+                                        ui.label(tn.clone());
+                                    }
+                                    ui.end_row();
+                                    // Tri
+                                    ui.strong("Tri :");
+                                    for (tn, c) in &fields {
+                                        let key = format!("{tn}.{c}");
+                                        let is_order =
+                                            self.vq_order.as_deref() == Some(key.as_str());
+                                        let cur = if is_order {
+                                            if self.vq_asc { "Croissant" } else { "Décroissant" }
+                                        } else {
+                                            "—"
+                                        };
+                                        let mut choice = cur.to_string();
+                                        egui::ComboBox::from_id_salt(format!("qbe_tri_{key}"))
+                                            .selected_text(cur)
+                                            .width(100.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut choice,
+                                                    "—".to_string(),
+                                                    "—",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut choice,
+                                                    "Croissant".to_string(),
+                                                    "Croissant",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut choice,
+                                                    "Décroissant".to_string(),
+                                                    "Décroissant",
+                                                );
+                                            });
+                                        if choice != cur {
+                                            match choice.as_str() {
+                                                "— " | "—" => {
+                                                    if is_order {
+                                                        self.vq_order = None;
+                                                    }
+                                                }
+                                                "Croissant" => {
+                                                    self.vq_order = Some(key.clone());
+                                                    self.vq_asc = true;
+                                                }
+                                                "Décroissant" => {
+                                                    self.vq_order = Some(key.clone());
+                                                    self.vq_asc = false;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    ui.end_row();
+                                    // Afficher
+                                    ui.strong("Afficher :");
+                                    for (tn, c) in &fields {
+                                        let mut on = self
+                                            .canvas
+                                            .iter()
+                                            .find(|t| t.name == *tn)
+                                            .and_then(|t| {
+                                                t.cols
+                                                    .iter()
+                                                    .position(|cc| cc == c)
+                                                    .map(|i| t.checked[i])
+                                            })
+                                            .unwrap_or(false);
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            if let Some(t) =
+                                                self.canvas.iter_mut().find(|t| t.name == *tn)
+                                            {
+                                                if let Some(i) =
+                                                    t.cols.iter().position(|cc| cc == c)
+                                                {
+                                                    t.checked[i] = on;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ui.end_row();
+                                    // Critères
+                                    ui.strong("Critères :");
+                                    for (tn, c) in &fields {
+                                        let key = format!("{tn}.{c}");
+                                        if !self.vq_crit.contains_key(&key) {
+                                            if let Some(f) =
+                                                self.vq_filters.iter().find(|f| f.col == key)
+                                            {
+                                                self.vq_crit.insert(
+                                                    key.clone(),
+                                                    format_criteria(&f.op, &f.val),
+                                                );
+                                            } else {
+                                                self.vq_crit.insert(key.clone(), String::new());
+                                            }
+                                        }
+                                        let txt = self.vq_crit.get_mut(&key).unwrap();
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut *txt)
+                                                    .desired_width(150.0)
+                                                    .hint_text("ex : > 1000"),
+                                            )
+                                            .changed()
+                                        {
+                                            crit_changed = true;
+                                        }
+                                    }
+                                    ui.end_row();
+                                });
                         });
-                    let tri_label = if self.vq_asc { "▲ croissant" } else { "▼ décroissant" };
-                    ui.toggle_value(&mut self.vq_asc, tri_label);
-                    ui.separator();
+                    if crit_changed {
+                        self.sync_criteria();
+                    }
+                }
+                ui.horizontal(|ui| {
                     ui.label("Limiter à");
                     ui.add(
                         egui::DragValue::new(&mut self.vq_limit)
@@ -1509,6 +1642,65 @@ fn split_qualified(s: &str) -> (String, String) {
 
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// Interprète le texte de la cellule « Critères » de la grille (style Access) :
+/// "> 1000", "<= 5", "Sene", "contient ali", "est vide"…
+fn parse_criteria(txt: &str) -> Option<(String, String)> {
+    let t = txt.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // Un opérateur seul sans valeur n'est pas un critère exploitable
+    if [">", "<", ">=", "<=", "<>", "!=", "=", "≥", "≤", "≠"]
+        .contains(&t)
+    {
+        return None;
+    }
+    const PREFIXES: [(&str, &str, bool); 15] = [
+        ("n'est pas vide", "n'est pas vide", false),
+        ("est vide", "est vide", false),
+        ("contient ", "contient", true),
+        ("commence par ", "commence par", true),
+        ("se termine par ", "se termine par", true),
+        (">=", "≥", true),
+        ("<=", "≤", true),
+        ("<>", "≠", true),
+        ("!=", "≠", true),
+        ("≥", "≥", true),
+        ("≤", "≤", true),
+        ("≠", "≠", true),
+        (">", ">", true),
+        ("<", "<", true),
+        ("=", "=", true),
+    ];
+    for (pfx, op, needs_val) in PREFIXES {
+        if let Some(rest) = t.strip_prefix(pfx) {
+            let v = rest.trim();
+            if needs_val && v.is_empty() {
+                continue;
+            }
+            return Some((op.to_string(), v.to_string()));
+        }
+    }
+    Some(("=".to_string(), t.to_string()))
+}
+
+/// Texte de la cellule « Critères » à partir d'un filtre existant
+fn format_criteria(op: &str, val: &str) -> String {
+    match op {
+        "est vide" | "n'est pas vide" => op.to_string(),
+        "contient" => format!("contient {val}"),
+        "commence par" => format!("commence par {val}"),
+        "se termine par" => format!("se termine par {val}"),
+        "=" => val.to_string(),
+        "≠" => format!("≠ {val}"),
+        ">" => format!("> {val}"),
+        "<" => format!("< {val}"),
+        "≥" => format!("≥ {val}"),
+        "≤" => format!("≤ {val}"),
+        other => format!("{other} {val}"),
+    }
 }
 
 fn fmt_i(n: i64) -> String {
@@ -1766,7 +1958,9 @@ mod tests {
         titles.sort_by(|a, b| {
             a.rect().top().total_cmp(&b.rect().top()).then(a.rect().left().total_cmp(&b.rect().left()))
         });
-        let t0 = titles[0].rect().center();
+        // Barre de titre = bande haute de la fenêtre
+        let wr = titles[0].rect();
+        let t0 = egui::pos2(wr.center().x, wr.top() + 10.0);
         let dest = egui::pos2(t0.x - 120.0, t0.y + 40.0);
         harness.drag_at(t0);
         harness.step();
@@ -1812,6 +2006,35 @@ mod tests {
         let sql = app.build_visual_sql();
         assert!(sql.contains("WHERE \"commande\".\"montant\" > 1000"), "{sql}");
         assert!(sql.contains("ORDER BY \"client\".\"nom\" DESC"), "{sql}");
+    }
+
+    #[test]
+    fn test_grille_critères_texte() {
+        // Le texte de la grille devient un filtre
+        let mut app = base_app();
+        app.vq_crit.insert("client.nom".into(), "contient Fall".into());
+        app.vq_crit.insert("commande.montant".into(), ">= 100".into());
+        app.vq_crit.insert("client._id".into(), "est vide".into());
+        app.sync_criteria();
+        assert!(
+            app.vq_filters
+                .iter()
+                .any(|f| f.col == "client.nom" && f.op == "contient" && f.val == "Fall")
+        );
+        assert!(
+            app.vq_filters
+                .iter()
+                .any(|f| f.col == "commande.montant" && f.op == "≥" && f.val == "100")
+        );
+        assert!(
+            app.vq_filters
+                .iter()
+                .any(|f| f.col == "client._id" && f.op == "est vide")
+        );
+        // Texte vide -> filtre retiré
+        app.vq_crit.insert("client.nom".into(), String::new());
+        app.sync_criteria();
+        assert!(!app.vq_filters.iter().any(|f| f.col == "client.nom"));
     }
 
     #[test]
