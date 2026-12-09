@@ -48,6 +48,17 @@ impl App {
             // Barre d'outils
             ui.horizontal(|ui| {
                 ui.heading("Requête visuelle");
+                // Bascule Visuel / Données / SQL (comme les onglets du haut)
+                for (v, name) in [
+                    (VqView::Visuel, "Visuel"),
+                    (VqView::Donnees, "Données"),
+                    (VqView::Sql, "SQL"),
+                ] {
+                    let b = ui.add(egui::Button::new(name).if_selected(self.vq_view == v));
+                    if b.clicked() {
+                        self.vq_view = v;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Vider le canevas").clicked() {
                         self.canvas.clear();
@@ -66,6 +77,7 @@ impl App {
             });
             ui.separator();
 
+            if self.vq_view == VqView::Visuel {
             // ---------------- Canevas ----------------
             let (crect, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 300.0), egui::Sense::hover());
@@ -615,7 +627,7 @@ impl App {
                 });
             });
 
-            // Exécuter
+            // Exécuter (visible dans la vue Visuel)
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let run = ui.add(
@@ -633,54 +645,61 @@ impl App {
                     }
                 }
             });
+            } // fin vue Visuel
 
-            // Sous-onglets : Données (résultat) / SQL (traduction de la requête)
-            ui.add_space(6.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                for (v, name) in [(VqView::Donnees, "Données"), (VqView::Sql, "SQL")] {
-                    let b = ui
-                        .add(egui::Button::new(name).if_selected(self.vq_view == v));
-                    if b.clicked() {
-                        self.vq_view = v;
+            // Vue Données : résultat de l'exécution
+            if self.vq_view == VqView::Donnees {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Exécuter à nouveau").clicked() {
+                        self.run_visual();
                     }
-                }
-            });
-            match self.vq_view {
-                VqView::Donnees => {
-                    if let Some(res) = self.vq_res.clone() {
-                        match res {
-                            Ok((r, msg)) => show_result_scroll(ui, &r, Some(&msg)),
-                            Err(e) => show_error(ui, &e),
+                    if ui.button("Exporter CSV").clicked() {
+                        if let Some(Ok((res, _))) = &self.vq_res {
+                            export_csv(&res.cols, &res.rows);
                         }
-                    } else {
+                    }
+                    if let Some(Ok((_, msg))) = &self.vq_res {
+                        ui.weak(msg);
+                    }
+                });
+                ui.separator();
+                match self.vq_res.clone() {
+                    Some(Ok((r, _msg))) => show_result_scroll(ui, &r, None),
+                    Some(Err(e)) => show_error(ui, &e),
+                    None => {
                         ui.add_space(6.0);
-                        ui.weak("Cliquez sur « Exécuter » pour voir le résultat ici.");
+                        ui.weak("Cliquez sur « Exécuter » dans la vue Visuel pour voir le résultat ici.");
                     }
                 }
-                VqView::Sql => {
-                    // Le SQL est la traduction en direct de la requête visuelle
-                    let sql = self.build_visual_sql();
-                    self.vq_sql = sql.clone();
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Copier").clicked() {
-                            ui.ctx().copy_text(sql.clone());
-                        }
-                        ui.weak("— traduction en direct du canevas et de la grille");
+            }
+
+            // Vue SQL : traduction en direct du canevas et de la grille
+            if self.vq_view == VqView::Sql {
+                let sql = self.build_visual_sql();
+                self.vq_sql = sql.clone();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Exécuter").clicked() {
+                        self.run_visual();
+                        self.vq_view = VqView::Donnees;
+                    }
+                    if ui.button("Copier").clicked() {
+                        ui.ctx().copy_text(sql.clone());
+                    }
+                    ui.weak("— traduction en direct du canevas et de la grille");
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("vq_sql_view")
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.vq_sql.clone())
+                                .desired_rows(12)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace)
+                                .interactive(false),
+                        );
                     });
-                    egui::ScrollArea::vertical()
-                        .id_salt("vq_sql_view")
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.vq_sql.clone())
-                                    .desired_rows(8)
-                                    .desired_width(f32::INFINITY)
-                                    .font(egui::TextStyle::Monospace)
-                                    .interactive(false),
-                            );
-                        });
-                }
             }
         });
     }

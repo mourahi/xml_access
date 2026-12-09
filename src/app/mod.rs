@@ -28,6 +28,7 @@ enum Tab {
 /// Sous-onglets de la requête visuelle : résultat ou SQL généré
 #[derive(Clone, Copy, PartialEq)]
 enum VqView {
+    Visuel,
     Donnees,
     Sql,
 }
@@ -126,7 +127,7 @@ impl App {
             vq_res: None,
             selected_join: None,
             vq_crit: Default::default(),
-            vq_view: VqView::Donnees,
+            vq_view: VqView::Visuel,
             sql_text: String::new(),
             sql_res: None,
             sql_running_at: None,
