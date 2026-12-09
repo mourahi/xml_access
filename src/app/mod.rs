@@ -96,6 +96,9 @@ pub struct App {
     vq_crit: std::collections::BTreeMap<String, String>,
     /// Ligne « Regroupement » de la grille : "table.col" -> op (Regroupement/Compte/Somme/…)
     vq_group: std::collections::BTreeMap<String, String>,
+    /// Exécution de la requête visuelle en arrière-plan
+    vq_running: bool,
+    vq_rx: Option<std::sync::mpsc::Receiver<Result<(QResult, String), String>>>,
     vq_view: VqView,
 
     // SQL
@@ -133,6 +136,8 @@ impl App {
             join_menu: None,
             vq_crit: Default::default(),
             vq_group: Default::default(),
+            vq_running: false,
+            vq_rx: None,
             vq_view: VqView::Visuel,
             sql_text: String::new(),
             sql_res: None,
@@ -234,6 +239,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_import();
+        self.poll_vq(ctx);
 
         // Titre de la fenêtre
         if let Some(db) = &self.db {

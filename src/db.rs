@@ -70,13 +70,23 @@ impl Db {
 
     /// Exécute du SQL. Retourne (résultat, message). Les SELECT sont limités à `max_rows`.
     pub fn run_sql(&self, sql: &str, max_rows: usize) -> Result<(QResult, String), String> {
-        let sql = sql.trim();
-        if sql.is_empty() {
-            return Err("Requête vide.".into());
-        }
+        run_sql_conn(&self.conn, sql, max_rows)
+    }
+}
+
+/// Exécution d'une requête sur une connexion donnée (utilisable dans un fil séparé)
+pub fn run_sql_conn(
+    conn: &Connection,
+    sql: &str,
+    max_rows: usize,
+) -> Result<(QResult, String), String> {
+    let sql = sql.trim();
+    if sql.is_empty() {
+        return Err("Requête vide.".into());
+    }
         let t0 = Instant::now();
 
-        match self.conn.prepare(sql) {
+        match conn.prepare(sql) {
             Ok(mut stmt) => {
                 let col_count = stmt.column_count();
                 if col_count == 0 {
@@ -125,13 +135,12 @@ impl Db {
             }
             Err(_) => {
                 // Pas une requête qui retourne des lignes : on exécute en lot
-                self.conn.execute_batch(sql).map_err(|e| e.to_string())?;
+                conn.execute_batch(sql).map_err(|e| e.to_string())?;
                 let msg = format!("✓ Requête exécutée en {:.1} ms", ms(t0));
                 Ok((QResult::default(), msg))
             }
         }
     }
-}
 
 pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))

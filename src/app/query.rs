@@ -3,7 +3,7 @@
 use eframe::egui;
 use crate::db::quote_ident;
 use crate::app::App;
-use super::Filter;
+use super::{Filter, VqView};
 
 
 
@@ -312,15 +312,52 @@ impl App {
         }
     }
 
+    /// Lance l'exécution en arrière-plan (l'interface reste réactive)
     pub(crate) fn run_visual(&mut self) {
         if self.canvas.is_empty() {
             self.status = "Glissez au moins une table dans le canevas.".into();
             return;
         }
+        if self.vq_running {
+            return; // une exécution est déjà en cours
+        }
         self.vq_sql = self.build_visual_sql();
-        if let Some(db) = &self.db {
-            let r = db.run_sql(&self.vq_sql, self.vq_limit.max(1));
-            self.vq_res = Some(r);
+        let Some(db) = &self.db else { return };
+        let path = db.path.clone();
+        let sql = self.vq_sql.clone();
+        let limit = self.vq_limit.max(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.vq_rx = Some(rx);
+        self.vq_running = true;
+        self.status = "Exécution de la requête…".into();
+        std::thread::spawn(move || {
+            let res = (|| {
+                let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+                crate::db::run_sql_conn(&conn, &sql, limit)
+            })();
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Relève le résultat de l'exécution d'arrière-plan (appelé à chaque trame)
+    pub(crate) fn poll_vq(&mut self, ctx: &egui::Context) {
+        if !self.vq_running {
+            return;
+        }
+        let mut done = None;
+        if let Some(rx) = &self.vq_rx {
+            if let Ok(res) = rx.try_recv() {
+                done = Some(res);
+            }
+        }
+        if let Some(res) = done {
+            self.vq_running = false;
+            self.vq_rx = None;
+            self.vq_res = Some(res);
+            self.vq_view = VqView::Donnees;
+        }
+        if self.vq_running {
+            ctx.request_repaint();
         }
     }
 

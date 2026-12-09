@@ -729,11 +729,13 @@ impl App {
             // Exécuter (visible dans la vue Visuel)
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let run = ui.add(
+                let run = ui.add_enabled(
+                    !self.vq_running,
                     egui::Button::new(egui::RichText::new("Exécuter").size(16.0))
                         .fill(egui::Color32::from_rgb(30, 110, 70))
                         .min_size(egui::vec2(140.0, 32.0)),
                 );
+                
                 if run.clicked() {
                     self.run_visual();
                     self.vq_view = VqView::Donnees;
@@ -750,7 +752,10 @@ impl App {
             if self.vq_view == VqView::Donnees {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Exécuter à nouveau").clicked() {
+                    if ui
+                        .add_enabled(!self.vq_running, egui::Button::new("Exécuter à nouveau"))
+                        .clicked()
+                    {
                         self.run_visual();
                     }
                     if ui.button("Exporter CSV").clicked() {
@@ -763,12 +768,20 @@ impl App {
                     }
                 });
                 ui.separator();
-                match self.vq_res.clone() {
-                    Some(Ok((r, _msg))) => show_result_scroll(ui, &r, None),
-                    Some(Err(e)) => show_error(ui, &e),
-                    None => {
-                        ui.add_space(6.0);
-                        ui.weak("Cliquez sur « Exécuter » dans la vue Visuel pour voir le résultat ici.");
+                if self.vq_running {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Exécution de la requête en cours…");
+                    });
+                } else {
+                    match self.vq_res.clone() {
+                        Some(Ok((r, _msg))) => show_result_scroll(ui, &r, None),
+                        Some(Err(e)) => show_error(ui, &e),
+                        None => {
+                            ui.add_space(6.0);
+                            ui.weak("Cliquez sur « Exécuter » dans la vue Visuel pour voir le résultat ici.");
+                        }
                     }
                 }
             }
@@ -779,7 +792,10 @@ impl App {
                 self.vq_sql = sql.clone();
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Exécuter").clicked() {
+                    if ui
+                        .add_enabled(!self.vq_running, egui::Button::new("Exécuter"))
+                        .clicked()
+                    {
                         self.run_visual();
                         self.vq_view = VqView::Donnees;
                     }
