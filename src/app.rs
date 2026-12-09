@@ -101,6 +101,7 @@ pub struct App {
     vq_limit: usize,
     vq_sql: String,
     vq_res: Option<Result<(QResult, String), String>>,
+    selected_join: Option<usize>,
 
     // SQL
     sql_text: String,
@@ -131,6 +132,7 @@ impl App {
             vq_limit: 1000,
             vq_sql: String::new(),
             vq_res: None,
+            selected_join: None,
             sql_text: String::new(),
             sql_res: None,
             sql_running_at: None,
@@ -863,6 +865,7 @@ impl App {
                     if ui.button("Vider le canevas").clicked() {
                         self.canvas.clear();
                         self.joins.clear();
+                        self.selected_join = None;
                         self.vq_filters.clear();
                         self.vq_order = None;
                         self.vq_res = None;
@@ -914,46 +917,47 @@ impl App {
                             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 78, 90))),
                     )
                     .show(ctx, |ui| {
-                        for (i, c) in t.cols.clone().into_iter().enumerate() {
-                            let mut on = t.checked[i];
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut on, "").changed() {
-                                    t.checked[i] = on;
+                        // Colonnes dans une zone défilante : les grandes tables
+                        // ne débordent plus du canevas
+                        egui::ScrollArea::vertical()
+                            .id_salt(win_id.with("cols"))
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                for (i, c) in t.cols.clone().into_iter().enumerate() {
+                                    let mut on = t.checked[i];
+                                    let row = ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            t.checked[i] = on;
+                                        }
+                                        let lab = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(c.clone())
+                                                    .monospace()
+                                                    .color(if t.checked[i] {
+                                                        egui::Color32::WHITE
+                                                    } else {
+                                                        egui::Color32::from_rgb(150, 155, 165)
+                                                    })
+                                                    .size(12.0),
+                                            )
+                                            .sense(egui::Sense::click_and_drag())
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                        );
+                                        if lab.drag_started() {
+                                            egui::DragAndDrop::set_payload(
+                                                ctx,
+                                                JoinPayload { table: t.name.clone(), col: c.clone() },
+                                            );
+                                        }
+                                        if lab.clicked() {
+                                            t.checked[i] = !t.checked[i];
+                                        }
+                                        lab.on_hover_cursor(egui::CursorIcon::Crosshair);
+                                    });
+                                    // rect complet de la ligne pour les liaisons et le dépôt
+                                    col_rects.push(((t.name.clone(), c.clone()), row.response.rect));
                                 }
-                                let lab = ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(c.clone())
-                                            .monospace()
-                                            .color(if t.checked[i] {
-                                                egui::Color32::WHITE
-                                            } else {
-                                                egui::Color32::from_rgb(150, 155, 165)
-                                            })
-                                            .size(12.0),
-                                    )
-                                    .sense(egui::Sense::click_and_drag())
-                                    .wrap_mode(egui::TextWrapMode::Truncate),
-                                );
-                                if lab.drag_started() {
-                                    egui::DragAndDrop::set_payload(
-                                        ctx,
-                                        JoinPayload { table: t.name.clone(), col: c.clone() },
-                                    );
-                                }
-                                if lab.clicked() {
-                                    t.checked[i] = !t.checked[i];
-                                }
-                                lab.on_hover_cursor(egui::CursorIcon::Crosshair);
-                                // rect complet de la ligne pour détecter le dépôt
-                                col_rects.push((
-                                    (t.name.clone(), c.clone()),
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(ui.min_rect().left(), ui.min_rect().top()),
-                                        egui::pos2(ui.min_rect().right(), ui.min_rect().bottom()),
-                                    ),
-                                ));
                             });
-                        }
                     });
                 if !open {
                     removed_table = Some(t.name.clone());
@@ -968,19 +972,27 @@ impl App {
                 }
             }
 
-            // Liaisons existantes
+            // Liaisons existantes (cliquer sur un trait pour le sélectionner)
+            if let Some(p) = pointer {
+                if p.y < crect.top() {
+                    self.selected_join = None;
+                }
+            }
             for (ji, j) in self.joins.iter().enumerate() {
                 let ra = col_rects.iter().find(|(k, _)| *k == j.a).map(|(_, r)| *r);
                 let rb = col_rects.iter().find(|(k, _)| *k == j.b).map(|(_, r)| *r);
                 if let (Some(ra), Some(rb)) = (ra, rb) {
                     let ca = ra.center();
                     let cb = rb.center();
-                    ov.line_segment(
-                        [ca, cb],
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(120, 180, 240)),
-                    );
+                    let sel = self.selected_join == Some(ji);
+                    let (col, w) = if sel {
+                        (egui::Color32::from_rgb(250, 190, 90), 3.0_f32)
+                    } else {
+                        (egui::Color32::from_rgb(120, 180, 240), 2.0_f32)
+                    };
+                    ov.line_segment([ca, cb], egui::Stroke::new(w, col));
                     for c in [ca, cb] {
-                        ov.circle_filled(c, 3.5, egui::Color32::from_rgb(120, 180, 240));
+                        ov.circle_filled(c, if sel { 5.0 } else { 3.5 }, col);
                     }
                     let mid = (ca.to_vec2() + cb.to_vec2()).to_pos2() / 2.0;
                     ov.text(
@@ -990,6 +1002,15 @@ impl App {
                         egui::FontId::proportional(10.0),
                         egui::Color32::from_rgb(255, 160, 160),
                     );
+                    // Zone cliquable autour du trait entier + sur le ×
+                    let (x0, x1) = if ca.x <= cb.x { (ca.x, cb.x) } else { (cb.x, ca.x) };
+                    let (y0, y1) = if ca.y <= cb.y { (ca.y, cb.y) } else { (cb.y, ca.y) };
+                    let hit = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+                        .expand(6.0);
+                    let jres = ui.interact(hit, egui::Id::new(("cv_join", ji)), egui::Sense::click());
+                    if jres.clicked() {
+                        self.selected_join = if sel { None } else { Some(ji) };
+                    }
                     let mres = ui.interact(
                         egui::Rect::from_center_size(mid, egui::vec2(14.0, 14.0)),
                         egui::Id::new(("cv_jx", ji)),
@@ -1004,11 +1025,13 @@ impl App {
                 if ji < self.joins.len() {
                     self.joins.remove(ji);
                 }
+                self.selected_join = None;
             }
 
             if let Some(name) = removed_table {
                 self.canvas.retain(|t| t.name != name);
                 self.joins.retain(|j| j.a.0 != name && j.b.0 != name);
+                self.selected_join = None;
             }
 
             // Dépôts (relâchement du pointeur). Important : vérifier le type AVANT
@@ -1110,6 +1133,57 @@ impl App {
                     egui::FontId::proportional(17.0),
                     egui::Color32::from_rgb(120, 125, 135),
                 );
+            }
+
+            // ---------------- Éditeur de la liaison sélectionnée ----------------
+            if let Some(ji) = self.selected_join {
+                if ji < self.joins.len() {
+                    let opts: Vec<(String, String)> = self
+                        .canvas
+                        .iter()
+                        .flat_map(|t| t.cols.iter().map(move |c| (t.name.clone(), c.clone())))
+                        .map(|(tn, c)| (format!("{tn}.{c}"), format!("{tn}.{c}")))
+                        .collect();
+                    let mut a = format!("{}.{}", self.joins[ji].a.0, self.joins[ji].a.1);
+                    let mut b = format!("{}.{}", self.joins[ji].b.0, self.joins[ji].b.1);
+                    let mut del = false;
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("Liaison {} :", ji + 1));
+                            egui::ComboBox::from_id_salt(format!("cv_edit_a_{ji}"))
+                                .selected_text(a.clone())
+                                .width(190.0)
+                                .show_ui(ui, |ui| {
+                                    for (v, label) in &opts {
+                                        ui.selectable_value(&mut a, v.clone(), label);
+                                    }
+                                });
+                            ui.label("\u{2194}");
+                            egui::ComboBox::from_id_salt(format!("cv_edit_b_{ji}"))
+                                .selected_text(b.clone())
+                                .width(190.0)
+                                .show_ui(ui, |ui| {
+                                    for (v, label) in &opts {
+                                        ui.selectable_value(&mut b, v.clone(), label);
+                                    }
+                                });
+                            if ui.button("Supprimer cette liaison").clicked() {
+                                del = true;
+                            }
+                        });
+                    });
+                    let (at, ac) = split_qualified(&a);
+                    let (bt, bc) = split_qualified(&b);
+                    if let Some(j) = self.joins.get_mut(ji) {
+                        j.a = (at, ac);
+                        j.b = (bt, bc);
+                    }
+                    if del {
+                        self.joins.remove(ji);
+                        self.selected_join = None;
+                    }
+                }
             }
 
             // ---------------- Filtres ----------------
