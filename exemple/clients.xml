@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<clients>
+  <client id="1" ville="Dakar">
+    <nom>Fall</nom>
+    <prenom>Aminata</prenom>
+    <commande montant="45000" date="2025-11-02">
+      <article><designation>Cahier</designation><qte>50</qte><prix>150</prix></article>
+      <article><designation>Stylo</designation><qte>100</qte><prix>120</prix></article>
+    </commande>
+    <commande montant="12500" date="2025-12-01">
+      <article><designation>Cartable</designation><qte>5</qte><prix>2500</prix></article>
+    </commande>
+  </client>
+  <client id="2" ville="Saint-Louis">
+    <nom>Sène</nom>
+    <prenom>Moussa</prenom>
+    <commande montant="9000" date="2025-10-15">
+      <article><designation>Agenda</designation><qte>10</qte><prix>900</prix></article>
+    </commande>
+  </client>
+</clients>
