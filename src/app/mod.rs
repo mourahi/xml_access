@@ -466,7 +466,7 @@ mod tests {
         );
         let sql = app.build_visual_sql();
         assert!(
-            sql.contains("INNER JOIN \"commande\" ON \"commande\".\"_parent_id\" = \"client\".\"_id\""),
+            sql.contains("LEFT JOIN \"commande\" ON \"commande\".\"_parent_id\" = \"client\".\"_id\""),
             "{sql}"
         );
     }
