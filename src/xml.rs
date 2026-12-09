@@ -28,6 +28,16 @@ fn local_name(raw: &[u8]) -> String {
     s.rsplit(':').next().unwrap_or(&s).to_string()
 }
 
+/// Attribut réservé XML (xml:space, xml:lang, xmlns*, xsi:*) — pas une donnée,
+/// ne doit jamais devenir une colonne.
+fn reserved_attr(raw: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(raw);
+    s.starts_with("xml:")
+        || s.starts_with("xmlns")
+        || s.starts_with("xsi:")
+        || s.starts_with("xlink:")
+}
+
 pub fn parse_xml(content: &[u8]) -> Result<Node, String> {
     let mut reader = Reader::from_reader(content);
     reader.config_mut().trim_text(true);
@@ -42,6 +52,9 @@ pub fn parse_xml(content: &[u8]) -> Result<Node, String> {
                 let mut attrs = Vec::new();
                 for a in e.attributes() {
                     let a = a.map_err(|e| e.to_string())?;
+                    if reserved_attr(a.key.as_ref()) {
+                        continue;
+                    }
                     let key = local_name(a.key.as_ref());
                     let val = a
                         .decode_and_unescape_value(reader.decoder())
@@ -56,6 +69,9 @@ pub fn parse_xml(content: &[u8]) -> Result<Node, String> {
                 let mut attrs = Vec::new();
                 for a in e.attributes() {
                     let a = a.map_err(|e| e.to_string())?;
+                    if reserved_attr(a.key.as_ref()) {
+                        continue;
+                    }
                     let key = local_name(a.key.as_ref());
                     let val = a
                         .decode_and_unescape_value(reader.decoder())
@@ -451,6 +467,26 @@ mod tests {
         assert_eq!(tables, vec!["racine", "item"]);
         let (res, _) = db.run_sql("SELECT tag, n FROM item", 100).unwrap();
         assert_eq!(res.rows[0], vec!["x | y", "3"]);
+    }
+
+    #[test]
+    fn test_xml_space_n_est_pas_une_colonne() {
+        // xml:space="preserve" est un attribut réservé : l'élément doit rester
+        // une feuille (colonne du parent), pas devenir une table avec une
+        // colonne parasite "space".
+        let db = mem_db();
+        let xml = br##"<r><eleve><Lieu_naissance_Ar xml:space="preserve">Fes</Lieu_naissance_Ar></eleve></r>"##;
+        import_xml(&db.conn, xml).unwrap();
+        let (res, _) = db
+            .run_sql("SELECT name FROM sqlite_master WHERE type='table'", 50)
+            .unwrap();
+        let tables: Vec<&str> = res.rows.iter().map(|r| r[0].as_str()).collect();
+        assert!(tables.contains(&"eleve"), "tables: {tables:?}");
+        assert!(!tables.contains(&"Lieu_naissance_Ar"), "tables: {tables:?}");
+        let (res, _) = db
+            .run_sql("SELECT eleve.Lieu_naissance_Ar FROM eleve", 10)
+            .unwrap();
+        assert_eq!(res.rows[0][0], "Fes");
     }
 
     #[test]
