@@ -91,6 +91,8 @@ pub struct App {
     vq_sql: String,
     vq_res: Option<Result<(QResult, String), String>>,
     selected_join: Option<usize>,
+    /// Menu contextuel (clic droit) sur une liaison : (index, position)
+    join_menu: Option<(usize, egui::Pos2)>,
     vq_crit: std::collections::BTreeMap<String, String>,
     vq_view: VqView,
 
@@ -126,6 +128,7 @@ impl App {
             vq_sql: String::new(),
             vq_res: None,
             selected_join: None,
+            join_menu: None,
             vq_crit: Default::default(),
             vq_view: VqView::Visuel,
             sql_text: String::new(),

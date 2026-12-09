@@ -228,6 +228,12 @@ impl App {
                 if let (Some(ra), Some(rb)) = (ra, rb) {
                     let ca = ra.center();
                     let cb = rb.center();
+                    // Extrémités sur le bord extérieur de la colonne, côté l'autre table
+                    let (pa, pb) = if ca.x <= cb.x {
+                        (egui::pos2(ra.right(), ca.y), egui::pos2(rb.left(), cb.y))
+                    } else {
+                        (egui::pos2(ra.left(), ca.y), egui::pos2(rb.right(), cb.y))
+                    };
                     let sel = self.selected_join == Some(ji);
                     let base = match j.kind {
                         JoinKind::Interne => egui::Color32::from_rgb(120, 180, 240),
@@ -239,18 +245,18 @@ impl App {
                     } else {
                         (base, 2.0_f32)
                     };
-                    ov.line_segment([ca, cb], egui::Stroke::new(w, col));
-                    for c in [ca, cb] {
+                    ov.line_segment([pa, pb], egui::Stroke::new(w, col));
+                    for c in [pa, pb] {
                         ov.circle_filled(c, if sel { 5.0 } else { 3.5 }, col);
                     }
                     // Flèche côté « tous les enregistrements » (jointure externe)
                     let arrow = match j.kind {
-                        JoinKind::Gauche => Some(cb),
-                        JoinKind::Droite => Some(ca),
+                        JoinKind::Gauche => Some(pb),
+                        JoinKind::Droite => Some(pa),
                         JoinKind::Interne => None,
                     };
                     if let Some(tip) = arrow {
-                        let from = if tip == cb { ca } else { cb };
+                        let from = if tip == pb { pa } else { pb };
                         let dir = (tip - from).normalized() * 9.0;
                         let perp = egui::vec2(-dir.y, dir.x) * 0.5;
                         let back = tip - dir;
@@ -260,7 +266,7 @@ impl App {
                             egui::Stroke::NONE,
                         ));
                     }
-                    let mid = (ca.to_vec2() + cb.to_vec2()).to_pos2() / 2.0;
+                    let mid = (pa.to_vec2() + pb.to_vec2()).to_pos2() / 2.0;
                     ov.text(
                         mid,
                         egui::Align2::CENTER_CENTER,
@@ -269,13 +275,17 @@ impl App {
                         egui::Color32::from_rgb(255, 160, 160),
                     );
                     // Zone cliquable autour du trait entier + sur le ×
-                    let (x0, x1) = if ca.x <= cb.x { (ca.x, cb.x) } else { (cb.x, ca.x) };
-                    let (y0, y1) = if ca.y <= cb.y { (ca.y, cb.y) } else { (cb.y, ca.y) };
+                    let (x0, x1) = if pa.x <= pb.x { (pa.x, pb.x) } else { (pb.x, pa.x) };
+                    let (y0, y1) = if pa.y <= pb.y { (pa.y, pb.y) } else { (pb.y, pa.y) };
                     let hit = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
                         .expand(6.0);
                     let jres = ui.interact(hit, egui::Id::new(("cv_join", ji)), egui::Sense::click());
                     if jres.clicked() {
                         self.selected_join = if sel { None } else { Some(ji) };
+                    }
+                    if jres.secondary_clicked() {
+                        self.selected_join = Some(ji);
+                        self.join_menu = Some((ji, ctx.input(|i| i.pointer.interact_pos().unwrap_or(mid))));
                     }
                     let mres = ui.interact(
                         egui::Rect::from_center_size(mid, egui::vec2(14.0, 14.0)),
@@ -287,6 +297,58 @@ impl App {
                     }
                 }
             }
+            // Menu contextuel sur une liaison (clic droit) : type + suppression
+            if let Some((ji, mpos)) = self.join_menu {
+                // Couche invisible plein écran pour fermer le menu au clic ailleurs
+                egui::Area::new(egui::Id::new("join_menu_bg"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        let full = ui.available_rect_before_wrap();
+                        let r = ui
+                            .allocate_rect(full, egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::Default);
+                        if r.clicked() || r.secondary_clicked() {
+                            self.join_menu = None;
+                        }
+                    });
+                egui::Area::new(egui::Id::new("join_menu"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(mpos)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(190.0);
+                            ui.weak("Type de liaison");
+                            ui.separator();
+                            let mut act = None;
+                            for (k, name) in [
+                                (JoinKind::Interne, "Correspondances uniquement"),
+                                (JoinKind::Gauche, "Tous de « gauche »"),
+                                (JoinKind::Droite, "Tous de « droite »"),
+                            ] {
+                                if ui
+                                    .add(
+                                        egui::Button::new(name)
+                                            .if_selected(self.joins.get(ji).map(|j| j.kind) == Some(k)),
+                                    )
+                                    .clicked()
+                                {
+                                    act = Some(k);
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Supprimer la liaison").clicked() {
+                                remove_join = Some(ji);
+                                self.join_menu = None;
+                            }
+                            if let (Some(k), Some(j)) = (act, self.joins.get_mut(ji)) {
+                                j.kind = k;
+                                self.join_menu = None;
+                            }
+                        });
+                    });
+            }
+
             if let Some(ji) = remove_join {
                 if ji < self.joins.len() {
                     self.joins.remove(ji);

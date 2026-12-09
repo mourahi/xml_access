@@ -249,7 +249,6 @@ impl App {
             self.status = format!("Table « {name} » introuvable ou vide.");
             return;
         }
-        let has_parent = cols.iter().any(|c| c == "_parent_id");
         let idx = self.canvas.len();
         let pos = pos
             .unwrap_or(egui::vec2(16.0 + (idx % 4) as f32 * 215.0, 34.0 + (idx / 4) as f32 * 210.0));
@@ -259,66 +258,8 @@ impl App {
             checked: vec![false; cols.len()],
             cols,
         });
-        let mut auto: Vec<String> = Vec::new();
-        if has_parent {
-            let parents: Vec<String> = self
-                .canvas
-                .iter()
-                .filter(|o| o.name != name && o.cols.iter().any(|c| c == "_id"))
-                .map(|o| o.name.clone())
-                .collect();
-            if parents.len() == 1 {
-                self.joins.push(CvJoin {
-                    a: (name.to_string(), "_parent_id".into()),
-                    b: (parents[0].clone(), "_id".into()),
-                    kind: JoinKind::Interne,
-                });
-                auto.push(format!("_parent_id → {}._id", parents[0]));
-            }
-        }
-        // Liaison automatique sur les colonnes de même nom (clés partagées
-        // comme CD_MIL, CD_COM…), sauf colonnes génériques
-        const GENERIC: [&str; 4] = ["actif", "datemodification", "space", "nom"];
-        for c in self
-            .canvas
-            .last()
-            .map(|t| t.cols.clone())
-            .unwrap_or_default()
-            .into_iter()
-        {
-            let lc = c.to_ascii_lowercase();
-            if lc.starts_with('_') || GENERIC.contains(&lc.as_str()) {
-                continue;
-            }
-            for o in &self.canvas {
-                if o.name == name {
-                    continue;
-                }
-                if let Some(oc) = o.cols.iter().find(|oc| oc.to_ascii_lowercase() == lc) {
-                    let deja = self.joins.iter().any(|j| {
-                        (j.a.0 == name && j.a.1.to_ascii_lowercase() == lc)
-                            || (j.b.0 == name && j.b.1.to_ascii_lowercase() == lc)
-                    });
-                    if !deja {
-                        self.joins.push(CvJoin {
-                            a: (name.to_string(), c.clone()),
-                            b: (o.name.clone(), oc.clone()),
-                            kind: JoinKind::Interne,
-                        });
-                        auto.push(format!("{c} ↔ {}.{}", o.name, oc));
-                    }
-                    break;
-                }
-            }
-        }
-        if auto.is_empty() {
-            self.status = format!("Table « {name} » posée sur le canevas.");
-        } else {
-            self.status = format!(
-                "Table « {name} » posée ; liaison(s) automatique(s) : {}.",
-                auto.join(", ")
-            );
-        }
+        // Les liaisons se créent à la main : glisser d'une colonne à une autre.
+                self.status = format!("Table « {name} » posée sur le canevas.");
     }
 
     pub(crate) fn add_table_to_canvas(&mut self, name: &str) {
