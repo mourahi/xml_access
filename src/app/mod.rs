@@ -94,6 +94,8 @@ pub struct App {
     /// Menu contextuel (clic droit) sur une liaison : (index, position)
     join_menu: Option<(usize, egui::Pos2)>,
     vq_crit: std::collections::BTreeMap<String, String>,
+    /// Ligne « Regroupement » de la grille : "table.col" -> op (Regroupement/Compte/Somme/…)
+    vq_group: std::collections::BTreeMap<String, String>,
     vq_view: VqView,
 
     // SQL
@@ -130,6 +132,7 @@ impl App {
             selected_join: None,
             join_menu: None,
             vq_crit: Default::default(),
+            vq_group: Default::default(),
             vq_view: VqView::Visuel,
             sql_text: String::new(),
             sql_res: None,
@@ -543,6 +546,18 @@ mod tests {
         let sql = app.build_visual_sql();
         assert!(sql.contains("WHERE \"commande\".\"montant\" > 1000"), "{sql}");
         assert!(sql.contains("ORDER BY \"client\".\"nom\" DESC"), "{sql}");
+    }
+
+    #[test]
+    fn test_regroupement_sql() {
+        let app = base_app();
+        let mut app = app;
+        app.add_table_to_canvas("client");
+        app.vq_group.insert("client.id".into(), "Regroupement".into());
+        app.vq_group.insert("client.nom".into(), "Compte".into());
+        let sql = app.build_visual_sql();
+        assert!(sql.contains("COUNT"), "COUNT attendu dans : {sql}");
+        assert!(sql.to_uppercase().contains("LIMIT 1000"));
     }
 
     #[test]

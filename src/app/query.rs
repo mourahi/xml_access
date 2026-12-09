@@ -191,6 +191,93 @@ impl App {
             sql.push_str(&format!("\nWHERE {}", conds.join("\n  AND ")));
         }
 
+        // GROUP BY / agrégats (ligne « Regroupement » de la grille)
+        let has_agg = self
+            .vq_group
+            .values()
+            .any(|op| !op.is_empty() && op != "Regroupement");
+        if has_agg && !sels.is_empty() {
+            // Refaire le SELECT avec les expressions d'agrégat
+            let mut sels2 = Vec::new();
+            let mut groups = Vec::new();
+            for t in &self.canvas {
+                for (c, on) in t.cols.iter().zip(&t.checked) {
+                    if *on {
+                        let key = format!("{}.{}", t.name, c);
+                        let col = format!("{}.{}", q(&t.name), q(c));
+                        let op = self.vq_group.get(&key).cloned().unwrap_or_default();
+                        match op.as_str() {
+                            "Compte" => sels2.push(format!("COUNT({col}) AS \"{key}\"")),
+                            "Somme" => sels2.push(format!("SUM({col}) AS \"{key}\"")),
+                            "Minimum" | "Premier" => {
+                                sels2.push(format!("MIN({col}) AS \"{key}\""))
+                            }
+                            "Maximum" | "Dernier" => {
+                                sels2.push(format!("MAX({col}) AS \"{key}\""))
+                            }
+                            _ => {
+                                // Regroupement ou vide → colonne de regroupement
+                                sels2.push(format!("{col} AS \"{key}\""));
+                                groups.push(col);
+                            }
+                        }
+                    }
+                }
+            }
+            let sel2 = if sels2.is_empty() {
+                select
+            } else {
+                sels2.join(", ")
+            };
+            // Remplacer le SELECT du début
+            let after_from = sql.find("\nFROM").unwrap_or(0);
+            sql = format!("SELECT {sel2}{}", &sql[after_from..]);
+            if !groups.is_empty() {
+                sql.push_str(&format!("\nGROUP BY {}", groups.join(", ")));
+            }
+            // HAVING : critères posés sur des colonnes agrégées
+            let mut haves = Vec::new();
+            for f in &self.vq_filters {
+                if !f.col.contains('.') {
+                    continue;
+                }
+                let op = self
+                    .vq_group
+                    .get(&f.col)
+                    .cloned()
+                    .unwrap_or_default();
+                if op.is_empty() || op == "Regroupement" {
+                    continue;
+                }
+                let (tn, cn) = split_qualified(&f.col);
+                let col = format!("{}.{}", q(&tn), q(&cn));
+                let num = f.val.trim().parse::<f64>().is_ok() && !f.val.trim().is_empty();
+                let lit = if num {
+                    f.val.trim().to_string()
+                } else {
+                    format!("'{}'", f.val.trim().replace('\'', "''"))
+                };
+                let expr = match op.as_str() {
+                    "Compte" => format!("COUNT({col})"),
+                    "Somme" => format!("SUM({col})"),
+                    "Minimum" | "Premier" => format!("MIN({col})"),
+                    _ => format!("MAX({col})"),
+                };
+                match f.op.as_str() {
+                    "=" => haves.push(format!("{expr} = {lit}")),
+                    "≠" => haves.push(format!("{expr} != {lit}")),
+                    ">" => haves.push(format!("{expr} > {lit}")),
+                    "<" => haves.push(format!("{expr} < {lit}")),
+                    "≥" => haves.push(format!("{expr} >= {lit}")),
+                    "≤" => haves.push(format!("{expr} <= {lit}")),
+                    _ => {}
+                }
+            }
+            if !haves.is_empty() {
+                sql.push_str(&format!("\nHAVING {}", haves.join("\n  AND ")));
+            }
+        }
+
         // ORDER BY
         if let Some(col) = &self.vq_order {
             if col.contains('.') {

@@ -65,6 +65,7 @@ impl App {
                         self.joins.clear();
                         self.selected_join = None;
                         self.vq_filters.clear();
+                        self.vq_group.clear();
                         self.vq_order = None;
                         self.vq_res = None;
                     }
@@ -642,6 +643,42 @@ impl App {
                                                 }
                                             }
                                         }
+                                    }
+                                    ui.end_row();
+                                    // Regroupement (GROUP BY / agrégats, style Access)
+                                    ui.strong("Regroupement :");
+                                    for (tn, c) in &fields {
+                                        let key = format!("{tn}.{c}");
+                                        if !self.vq_group.contains_key(&key) {
+                                            self.vq_group.insert(key.clone(), String::new());
+                                        }
+                                        const OPS: [&str; 8] = [
+                                            "",
+                                            "Regroupement",
+                                            "Compte",
+                                            "Somme",
+                                            "Minimum",
+                                            "Maximum",
+                                            "Premier",
+                                            "Dernier",
+                                        ];
+                                        let txt = self.vq_group.get_mut(&key).unwrap();
+                                        egui::ComboBox::from_id_salt(("vq_group", &key))
+                                            .selected_text(
+                                                if txt.is_empty() { "—" } else { txt.as_str() },
+                                            )
+                                            .width(120.0)
+                                            .show_ui(ui, |ui| {
+                                                for op in OPS {
+                                                    let lbl =
+                                                        if op.is_empty() { "—" } else { op };
+                                                    ui.selectable_value(
+                                                        &mut *txt,
+                                                        op.to_string(),
+                                                        lbl,
+                                                    );
+                                                }
+                                            });
                                     }
                                     ui.end_row();
                                     // Critères
