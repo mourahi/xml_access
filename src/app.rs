@@ -17,10 +17,10 @@ enum Tab {
 }
 
 const TABS: [(Tab, &str); 4] = [
-    (Tab::Import, "📥  Importer"),
-    (Tab::Donnees, "🗂  Données"),
-    (Tab::Visuel, "🔍  Requête visuelle"),
-    (Tab::Sql, "✏️  SQL"),
+    (Tab::Import, "Importer"),
+    (Tab::Donnees, "Données"),
+    (Tab::Visuel, "Requête visuelle"),
+    (Tab::Sql, "SQL"),
 ];
 
 #[derive(Clone)]
@@ -41,6 +41,31 @@ const OPS: [&str; 11] = [
     "=", "≠", ">", "<", "≥", "≤", "contient", "commence par", "se termine par", "est vide",
     "n'est pas vide",
 ];
+
+/// Table posée sur le canevas de la requête visuelle
+#[derive(Clone)]
+struct CvTable {
+    name: String,
+    pos: egui::Vec2,
+    cols: Vec<String>,
+    checked: Vec<bool>,
+}
+
+/// Liaison (jointure) entre deux colonnes de deux tables
+#[derive(Clone, PartialEq)]
+struct CvJoin {
+    a: (String, String),
+    b: (String, String),
+}
+
+#[derive(Clone)]
+struct TablePayload(String);
+
+#[derive(Clone)]
+struct JoinPayload {
+    table: String,
+    col: String,
+}
 
 type ImportMsg = Result<(String, Vec<String>, usize), String>;
 
@@ -67,9 +92,9 @@ pub struct App {
     table_loaded_for: Option<String>,
     table_dirty: bool,
 
-    // Requête visuelle
-    vq_table: String,
-    vq_cols: Vec<(String, bool)>,
+    // Requête visuelle (canevas style Access)
+    canvas: Vec<CvTable>,
+    joins: Vec<CvJoin>,
     vq_filters: Vec<Filter>,
     vq_order: Option<String>,
     vq_asc: bool,
@@ -98,8 +123,8 @@ impl App {
             table_res: None,
             table_loaded_for: None,
             table_dirty: false,
-            vq_table: String::new(),
-            vq_cols: Vec::new(),
+            canvas: Vec::new(),
+            joins: Vec::new(),
             vq_filters: vec![],
             vq_order: None,
             vq_asc: true,
@@ -131,8 +156,8 @@ impl App {
         self.table_res = None;
         self.table_loaded_for = None;
         self.table_dirty = true;
-        self.vq_table.clear();
-        self.vq_cols.clear();
+        self.canvas.clear();
+        self.joins.clear();
         self.vq_filters.clear();
         self.vq_order = None;
         self.vq_res = None;
@@ -254,12 +279,12 @@ impl App {
             match m {
                 Ok((name, tables, n)) => {
                     self.log(format!(
-                        "✓ {name} → {} table(s), {n} ligne(s) : {}",
+                        "[OK] {name} → {} table(s), {n} ligne(s) : {}",
                         tables.len(),
                         tables.join(", ")
                     ));
                 }
-                Err(e) => self.log(format!("✗ {e}")),
+                Err(e) => self.log(format!("[ERREUR] {e}")),
             }
         }
         if finished {
@@ -278,7 +303,7 @@ impl App {
             return;
         }
         if !p.exists() {
-            self.log(format!("✗ Fichier introuvable : {}", p.display()));
+            self.log(format!("[ERREUR] Fichier introuvable : {}", p.display()));
             return;
         }
         self.start_import(db.path.clone(), vec![p]);
@@ -301,27 +326,91 @@ impl App {
     }
 
     fn build_visual_sql(&self) -> String {
-        let cols: Vec<String> = self
-            .vq_cols
-            .iter()
-            .filter(|(_, s)| *s)
-            .map(|(c, _)| quote_ident(c))
-            .collect();
-        let select = if cols.is_empty() {
-            "*".to_string()
+        if self.canvas.is_empty() {
+            return String::new();
+        }
+        let q = quote_ident;
+
+        // SELECT : colonnes cochées sur chaque boîte
+        let mut sels = Vec::new();
+        for t in &self.canvas {
+            for (c, on) in t.cols.iter().zip(&t.checked) {
+                if *on {
+                    sels.push(format!(
+                        "{}.{} AS \"{}.{}\"",
+                        q(&t.name),
+                        q(c),
+                        t.name,
+                        c
+                    ));
+                }
+            }
+        }
+        let select = if sels.is_empty() {
+            format!("{}.*", q(&self.canvas[0].name))
         } else {
-            cols.join(", ")
+            sels.join(", ")
         };
-        let mut sql = format!(
-            "SELECT {select}\nFROM {}",
-            quote_ident(&self.vq_table)
-        );
+        let mut sql = format!("SELECT {select}\nFROM {}", q(&self.canvas[0].name));
+
+        // JOINs : on part de la 1re table et on attache les tables reliées
+        let mut included: Vec<String> = vec![self.canvas[0].name.clone()];
+        let mut rest: Vec<usize> = (1..self.canvas.len()).collect();
+        while !rest.is_empty() {
+            let mut pick: Option<(usize, String)> = None;
+            for (ri, &ti) in rest.iter().enumerate() {
+                let t = &self.canvas[ti];
+                for j in &self.joins {
+                    let cond = if j.a.0 == t.name && included.contains(&j.b.0) {
+                        Some(format!(
+                            "{}.{} = {}.{}",
+                            q(&t.name),
+                            q(&j.a.1),
+                            q(&j.b.0),
+                            q(&j.b.1)
+                        ))
+                    } else if j.b.0 == t.name && included.contains(&j.a.0) {
+                        Some(format!(
+                            "{}.{} = {}.{}",
+                            q(&t.name),
+                            q(&j.b.1),
+                            q(&j.a.0),
+                            q(&j.a.1)
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(cd) = cond {
+                        pick = Some((ri, cd));
+                        break;
+                    }
+                }
+                if pick.is_some() {
+                    break;
+                }
+            }
+            match pick {
+                Some((ri, cond)) => {
+                    let t = &self.canvas[rest.remove(ri)];
+                    included.push(t.name.clone());
+                    sql.push_str(&format!("\nLEFT JOIN {} ON {}", q(&t.name), cond));
+                }
+                None => break,
+            }
+        }
+        // Tables non reliées : produit cartésien
+        for ti in rest {
+            sql.push_str(&format!("\nCROSS JOIN {}", q(&self.canvas[ti].name)));
+        }
+
+        // WHERE
         let mut conds = Vec::new();
         for f in &self.vq_filters {
-            if f.col.is_empty() {
+            if !f.col.contains('.') {
                 continue;
             }
-            let c = quote_ident(&f.col);
+            let (tn, cn) = split_qualified(&f.col);
+            let c = format!("{}.{}", q(&tn), q(&cn));
             let num = f.val.trim().parse::<f64>().is_ok() && !f.val.trim().is_empty();
             let lit = if num {
                 f.val.trim().to_string()
@@ -355,19 +444,26 @@ impl App {
         if !conds.is_empty() {
             sql.push_str(&format!("\nWHERE {}", conds.join("\n  AND ")));
         }
+
+        // ORDER BY
         if let Some(col) = &self.vq_order {
-            sql.push_str(&format!(
-                "\nORDER BY {} {}",
-                quote_ident(col),
-                if self.vq_asc { "ASC" } else { "DESC" }
-            ));
+            if col.contains('.') {
+                let (tn, cn) = split_qualified(col);
+                sql.push_str(&format!(
+                    "\nORDER BY {}.{} {}",
+                    q(&tn),
+                    q(&cn),
+                    if self.vq_asc { "ASC" } else { "DESC" }
+                ));
+            }
         }
         sql.push_str(&format!("\nLIMIT {}", self.vq_limit.max(1)));
         sql
     }
 
     fn run_visual(&mut self) {
-        if self.vq_table.is_empty() {
+        if self.canvas.is_empty() {
+            self.status = "Glissez au moins une table dans le canevas.".into();
             return;
         }
         self.vq_sql = self.build_visual_sql();
@@ -391,25 +487,51 @@ impl App {
         }
     }
 
-    fn load_visual_table(&mut self) {
-        let Some(db) = &self.db else { return };
-        let selected = self.sel_table.clone().unwrap_or_default();
-        if self.vq_table.is_empty() && !self.tables.is_empty() {
-            // première table par défaut
-            self.vq_table = selected.clone();
-        }
-        if self.vq_table.is_empty() {
+    /// Pose une table sur le canevas (+ liaison auto _parent_id → _id)
+    fn add_table_to_canvas_at(&mut self, name: &str, pos: Option<egui::Vec2>) {
+        if self.canvas.iter().any(|t| t.name == name) {
             return;
         }
-        let want = self.vq_table.clone();
-        let cols = db.columns(&want);
-        let known: Vec<String> = self.vq_cols.iter().map(|(c, _)| c.clone()).collect();
-        if known != cols {
-            self.vq_cols = cols.into_iter().map(|c| (c, true)).collect();
-            self.vq_filters.clear();
-            self.vq_order = None;
-            self.vq_res = None;
+        let Some(db) = &self.db else { return };
+        let cols = db.columns(name);
+        if cols.is_empty() {
+            self.status = format!("Table « {name} » introuvable ou vide.");
+            return;
         }
+        let has_parent = cols.iter().any(|c| c == "_parent_id");
+        let idx = self.canvas.len();
+        let pos = pos
+            .unwrap_or(egui::vec2(16.0 + (idx % 4) as f32 * 215.0, 34.0 + (idx / 4) as f32 * 210.0));
+        self.canvas.push(CvTable {
+            name: name.to_string(),
+            pos: pos.max(egui::Vec2::ZERO).min(egui::vec2(10_000.0, 10_000.0)),
+            checked: vec![false; cols.len()],
+            cols,
+        });
+        if has_parent {
+            let parents: Vec<String> = self
+                .canvas
+                .iter()
+                .filter(|o| o.name != name && o.cols.iter().any(|c| c == "_id"))
+                .map(|o| o.name.clone())
+                .collect();
+            if parents.len() == 1 {
+                self.joins.push(CvJoin {
+                    a: (name.to_string(), "_parent_id".into()),
+                    b: (parents[0].clone(), "_id".into()),
+                });
+                self.status = format!(
+                    "Table « {name} » posée sur le canevas, liaison automatique vers {}.",
+                    parents[0]
+                );
+                return;
+            }
+        }
+        self.status = format!("Table « {name} » posée sur le canevas.");
+    }
+
+    fn add_table_to_canvas(&mut self, name: &str) {
+        self.add_table_to_canvas_at(name, None);
     }
 }
 
@@ -432,12 +554,16 @@ impl eframe::App for App {
         self.top_panel(ctx);
         self.bottom_panel(ctx);
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Import => self.ui_import(ui),
-            Tab::Donnees => self.ui_data(ctx, ui),
-            Tab::Visuel => self.ui_visual(ui),
-            Tab::Sql => self.ui_sql(ctx, ui),
-        });
+        match self.tab {
+            Tab::Import => {
+                egui::CentralPanel::default().show(ctx, |ui| self.ui_import(ui));
+            }
+            Tab::Donnees => self.ui_data(ctx),
+            Tab::Visuel => self.ui_visual(ctx),
+            Tab::Sql => {
+                egui::CentralPanel::default().show(ctx, |ui| self.ui_sql(ctx, ui));
+            }
+        }
     }
 }
 
@@ -499,14 +625,14 @@ impl App {
                 ui.label("Importez vos fichiers XML dans une base locale, puis interrogez-les en SQL.");
                 ui.add_space(24.0);
                 if ui
-                    .add(egui::Button::new(egui::RichText::new("🗄  Créer une base de données").size(17.0)).min_size(egui::vec2(280.0, 42.0)))
+                    .add(egui::Button::new(egui::RichText::new("Créer une base de données").size(17.0)).min_size(egui::vec2(280.0, 42.0)))
                     .clicked()
                 {
                     self.new_db();
                 }
                 ui.add_space(8.0);
                 if ui
-                    .add(egui::Button::new(egui::RichText::new("📂  Ouvrir une base existante").size(17.0)).min_size(egui::vec2(280.0, 42.0)))
+                    .add(egui::Button::new(egui::RichText::new("Ouvrir une base existante").size(17.0)).min_size(egui::vec2(280.0, 42.0)))
                     .clicked()
                 {
                     self.open_db();
@@ -546,7 +672,7 @@ impl App {
 
             // Section import
             ui.group(|ui| {
-                ui.heading("📥  Importer des fichiers XML");
+                ui.heading("Importer des fichiers XML");
                 ui.label(
                     "Chaque élément répété devient une table. Attributs et éléments simples → colonnes ; \
                     sous-éléments complexes → tables liées par _parent_id.",
@@ -556,7 +682,7 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui
                             .add(
-                                egui::Button::new(egui::RichText::new("📁  Choisir des fichiers XML…").size(15.0))
+                                egui::Button::new(egui::RichText::new("Choisir des fichiers XML…").size(15.0))
                                     .min_size(egui::vec2(240.0, 32.0)),
                             )
                             .clicked()
@@ -589,7 +715,7 @@ impl App {
 
             // Journal
             ui.group(|ui| {
-                ui.heading("📜  Journal");
+                ui.heading("Journal");
                 egui::ScrollArea::vertical()
                     .max_height(ui.available_height())
                     .stick_to_bottom(true)
@@ -607,14 +733,14 @@ impl App {
 
     // ------------------------------------------------------------------ onglet Données
 
-    fn ui_data(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn ui_data(&mut self, ctx: &egui::Context) {
         self.load_table_preview();
 
         egui::SidePanel::left("tables_side").resizable(true).min_width(180.0).show(ctx, |ui| {
             ui.add_space(6.0);
-            ui.heading("🗂  Tables");
+            ui.heading("  Tables");
             ui.add_space(4.0);
-            if ui.button("🔄 Actualiser").clicked() {
+            if ui.button("Actualiser").clicked() {
                 self.refresh_tables();
                 self.table_dirty = true;
             }
@@ -622,7 +748,7 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut click = None;
                 for t in &self.tables {
-                    let label = format!("{}  ({})  ▸{}col", t.name, fmt_i(t.rows), t.cols);
+                    let label = format!("{}  ({})  ·{}col", t.name, fmt_i(t.rows), t.cols);
                     if ui
                         .add(
                             egui::Button::selectable(self.sel_table.as_deref() == Some(&t.name), label)
@@ -642,22 +768,22 @@ impl App {
             });
         });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ctx, |ui| {
             match self.sel_table.clone() {
                 Some(name) => {
                     ui.horizontal(|ui| {
                         ui.heading(&name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(Ok(res)) = self.table_res.clone() {
-                                if ui.button("💾 Exporter CSV").clicked() {
+                                if ui.button("Exporter CSV").clicked() {
                                     export_csv(&res.cols, &res.rows);
                                 }
                             }
-                            if ui.button("🔍 Requête sur cette table").clicked() {
-                                self.vq_table = name.clone();
+                            if ui.button("Requête sur cette table").clicked() {
+                                self.add_table_to_canvas(&name);
                                 self.tab = Tab::Visuel;
                             }
-                            if ui.button("✏️ SQL").clicked() {
+                            if ui.button("SQL").clicked() {
                                 self.sql_text =
                                     format!("SELECT * FROM {} LIMIT 100", quote_ident(&name));
                                 self.tab = Tab::Sql;
@@ -684,81 +810,331 @@ impl App {
 
     // ------------------------------------------------------------------ onglet Visuel
 
-    fn ui_visual(&mut self, ui: &mut egui::Ui) {
+    fn ui_visual(&mut self, ctx: &egui::Context) {
         if self.db.is_none() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(40.0);
-                ui.weak("Ouvrez d'abord une base de données.");
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.weak("Ouvrez d'abord une base de données.");
+                });
             });
             return;
         }
-        self.load_visual_table();
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // Choix de la table
-            ui.group(|ui| {
-                ui.heading("1️⃣  Table");
-                ui.horizontal(|ui| {
-                    ui.label("Table :");
-                    egui::ComboBox::from_id_salt("vq_table")
-                        .selected_text(&self.vq_table)
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for t in &self.tables {
-                                ui.selectable_value(&mut self.vq_table, t.name.clone(), &t.name);
-                            }
-                        });
+        // ---------------- Liste des tables (droite) ----------------
+        egui::SidePanel::right("vq_tables")
+            .resizable(true)
+            .min_width(170.0)
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.heading("  Tables");
+                ui.weak("Glissez une table vers le canevas, ou cliquez pour l'ajouter.");
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for t in self.tables.clone() {
+                        // Libellé identique à l'onglet Données
+                        let label = format!(
+                            "{}  ({})  ·{}col",
+                            t.name,
+                            fmt_i(t.rows),
+                            t.cols
+                        );
+                        let on_canvas = self.canvas.iter().any(|c| c.name == t.name);
+                        let btn = egui::Button::selectable(on_canvas, label)
+                            .sense(egui::Sense::click_and_drag())
+                            .min_size(egui::vec2(ui.available_width(), 26.0));
+                        let resp = ui.add(btn);
+                        if resp.drag_started() {
+                            egui::DragAndDrop::set_payload(ctx, TablePayload(t.name.clone()));
+                        }
+                        if resp.clicked() {
+                            self.add_table_to_canvas(&t.name);
+                        }
+                        resp.on_hover_cursor(egui::CursorIcon::Grab);
+                    }
                 });
             });
 
-            // Colonnes
-            ui.group(|ui| {
-                ui.heading("2️⃣  Colonnes à afficher");
-                if self.vq_cols.is_empty() {
-                    ui.weak("Aucune colonne.");
-                }
-                let mut i = 0;
-                let per_row = 4;
-                while i < self.vq_cols.len() {
-                    ui.horizontal(|ui| {
-                        for _ in 0..per_row {
-                            if let Some((c, on)) = self.vq_cols.get_mut(i) {
-                                ui.checkbox(on, c.clone());
-                            }
-                            i += 1;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Barre d'outils
+            ui.horizontal(|ui| {
+                ui.heading("Requête visuelle");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Vider le canevas").clicked() {
+                        self.canvas.clear();
+                        self.joins.clear();
+                        self.vq_filters.clear();
+                        self.vq_order = None;
+                        self.vq_res = None;
+                    }
+                    ui.label(format!(
+                        "{} table(s) · {} liaison(s)",
+                        self.canvas.len(),
+                        self.joins.len()
+                    ));
+                });
+            });
+            ui.separator();
+
+            // ---------------- Canevas ----------------
+            let (crect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 300.0), egui::Sense::hover());
+            ui.painter_at(crect).rect_filled(crect, 6.0, egui::Color32::from_rgb(22, 24, 28));
+
+            let pointer = ctx.input(|i| i.pointer.interact_pos());
+            let released = ctx.input(|i| i.pointer.any_released());
+
+            // Peintre au-dessus des fenêtres : traits de liaison + fantôme
+            let ov = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("cv_overlay"),
+            ));
+
+            let mut col_rects: Vec<((String, String), egui::Rect)> = Vec::new();
+            let mut removed_table: Option<String> = None;
+            let mut remove_join: Option<usize> = None;
+
+            // Boîtes de tables = vraies fenêtres egui, déplaçables par leur barre de titre
+            for t in &mut self.canvas {
+                let win_id = egui::Id::new(("cv_win", t.name.clone()));
+                let mut open = true;
+                egui::Window::new(t.name.clone())
+                    .id(win_id)
+                    .open(&mut open)
+                    .default_pos(crect.min + t.pos)
+                    .default_width(230.0)
+                    .min_width(170.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(40, 44, 52))
+                            .corner_radius(6.0)
+                            .inner_margin(8.0)
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 78, 90))),
+                    )
+                    .show(ctx, |ui| {
+                        for (i, c) in t.cols.clone().into_iter().enumerate() {
+                            let mut on = t.checked[i];
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut on, "").changed() {
+                                    t.checked[i] = on;
+                                }
+                                let lab = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(c.clone())
+                                            .monospace()
+                                            .color(if t.checked[i] {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                egui::Color32::from_rgb(150, 155, 165)
+                                            })
+                                            .size(12.0),
+                                    )
+                                    .sense(egui::Sense::click_and_drag())
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                                );
+                                if lab.drag_started() {
+                                    egui::DragAndDrop::set_payload(
+                                        ctx,
+                                        JoinPayload { table: t.name.clone(), col: c.clone() },
+                                    );
+                                }
+                                if lab.clicked() {
+                                    t.checked[i] = !t.checked[i];
+                                }
+                                lab.on_hover_cursor(egui::CursorIcon::Crosshair);
+                                // rect complet de la ligne pour détecter le dépôt
+                                col_rects.push((
+                                    (t.name.clone(), c.clone()),
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(ui.min_rect().left(), ui.min_rect().top()),
+                                        egui::pos2(ui.min_rect().right(), ui.min_rect().bottom()),
+                                    ),
+                                ));
+                            });
                         }
                     });
+                if !open {
+                    removed_table = Some(t.name.clone());
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Tout cocher").clicked() {
-                        for (_, on) in self.vq_cols.iter_mut() {
-                            *on = true;
-                        }
-                    }
-                    if ui.button("Tout décocher").clicked() {
-                        for (_, on) in self.vq_cols.iter_mut() {
-                            *on = false;
-                        }
-                    }
-                });
-            });
+            }
 
-            // Filtres
+            // Synchroniser les positions des boîtes depuis les fenêtres
+            for t in &mut self.canvas {
+                let win_id = egui::Id::new(("cv_win", t.name.clone()));
+                if let Some(rect) = ctx.memory(|m| m.area_rect(win_id)) {
+                    t.pos = rect.min - crect.min;
+                }
+            }
+
+            // Liaisons existantes
+            for (ji, j) in self.joins.iter().enumerate() {
+                let ra = col_rects.iter().find(|(k, _)| *k == j.a).map(|(_, r)| *r);
+                let rb = col_rects.iter().find(|(k, _)| *k == j.b).map(|(_, r)| *r);
+                if let (Some(ra), Some(rb)) = (ra, rb) {
+                    let ca = ra.center();
+                    let cb = rb.center();
+                    ov.line_segment(
+                        [ca, cb],
+                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(120, 180, 240)),
+                    );
+                    for c in [ca, cb] {
+                        ov.circle_filled(c, 3.5, egui::Color32::from_rgb(120, 180, 240));
+                    }
+                    let mid = (ca.to_vec2() + cb.to_vec2()).to_pos2() / 2.0;
+                    ov.text(
+                        mid,
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        egui::FontId::proportional(10.0),
+                        egui::Color32::from_rgb(255, 160, 160),
+                    );
+                    let mres = ui.interact(
+                        egui::Rect::from_center_size(mid, egui::vec2(14.0, 14.0)),
+                        egui::Id::new(("cv_jx", ji)),
+                        egui::Sense::click(),
+                    );
+                    if mres.clicked() {
+                        remove_join = Some(ji);
+                    }
+                }
+            }
+            if let Some(ji) = remove_join {
+                if ji < self.joins.len() {
+                    self.joins.remove(ji);
+                }
+            }
+
+            if let Some(name) = removed_table {
+                self.canvas.retain(|t| t.name != name);
+                self.joins.retain(|j| j.a.0 != name && j.b.0 != name);
+            }
+
+            // Dépôts (relâchement du pointeur). Important : vérifier le type AVANT
+            // take_payload, qui efface le payload même si le downcast échoue.
+            if released {
+                if egui::DragAndDrop::has_payload_of_type::<JoinPayload>(ctx) {
+                    let pay = egui::DragAndDrop::take_payload::<JoinPayload>(ctx).unwrap();
+                    if let Some(pos) = pointer {
+                        if let Some(((t, c), _)) = col_rects.iter().find(|(_, r)| r.contains(pos)) {
+                            if t != &pay.table && !self.joins.iter().any(|j| {
+                                (j.a.0 == pay.table && j.a.1 == pay.col && j.b.0 == *t && j.b.1 == *c)
+                                    || (j.b.0 == pay.table && j.b.1 == pay.col && j.a.0 == *t && j.a.1 == *c)
+                            }) {
+                                self.joins.push(CvJoin {
+                                    a: (pay.table.clone(), pay.col.clone()),
+                                    b: (t.clone(), c.clone()),
+                                });
+                                self.status = format!("Liaison {} → {} créée.", pay.col, c);
+                            }
+                        }
+                    }
+                } else if egui::DragAndDrop::has_payload_of_type::<TablePayload>(ctx) {
+                    let pay = egui::DragAndDrop::take_payload::<TablePayload>(ctx).unwrap();
+                    if let Some(pos) = pointer {
+                        if crect.contains(pos) {
+                            self.add_table_to_canvas_at(
+                                &pay.0,
+                                Some(pos - crect.min - egui::vec2(95.0, 14.0)),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Liaison en cours de tracé
+            if let Some(src) = egui::DragAndDrop::payload::<JoinPayload>(ctx) {
+                if let Some(pos) = pointer {
+                    if let Some((_, r)) = col_rects
+                        .iter()
+                        .find(|((t, c), _)| *t == src.table && *c == src.col)
+                    {
+                        ov.line_segment(
+                            [r.center(), pos],
+                            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(120, 180, 240)),
+                        );
+                    }
+                    if let Some((_, r)) = col_rects.iter().find(|(_, r)| r.contains(pos)) {
+                        ov.rect_stroke(
+                            *r,
+                            3.0,
+                            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(150, 220, 150)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+
+            // Fantôme de la table suivie pendant le glissement
+            if let Some(pg) = egui::DragAndDrop::payload::<TablePayload>(ctx) {
+                let over_canvas = pointer.map(|pp| crect.contains(pp)).unwrap_or(false);
+                if over_canvas {
+                    ov.rect_stroke(
+                        crect,
+                        6.0,
+                        egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(120, 180, 240)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(pp) = pointer {
+                    let fill = if over_canvas {
+                        egui::Color32::from_rgba_unmultiplied(45, 130, 90, 160)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(45, 95, 140, 130)
+                    };
+                    let ghost = egui::Rect::from_center_size(pp, egui::vec2(160.0, 30.0));
+                    ov.rect_filled(ghost, 5.0, fill);
+                    ov.text(
+                        ghost.center(),
+                        egui::Align2::CENTER_CENTER,
+                        pg.0.clone(),
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::WHITE,
+                    );
+                    ov.text(
+                        ghost.center() + egui::vec2(0.0, -12.0),
+                        egui::Align2::CENTER_CENTER,
+                        if over_canvas { "Relâchez pour déposer la table" } else { "Déposez sur le canevas" },
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::from_rgb(200, 220, 255),
+                    );
+                }
+            }
+
+            if self.canvas.is_empty() {
+                ui.painter_at(crect).text(
+                    crect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Glissez une table depuis la liste de droite",
+                    egui::FontId::proportional(17.0),
+                    egui::Color32::from_rgb(120, 125, 135),
+                );
+            }
+
+            // ---------------- Filtres ----------------
+            ui.add_space(8.0);
             ui.group(|ui| {
                 ui.heading("3️⃣  Filtres (conditions ET)");
+                let options: Vec<(String, String)> = self
+                    .canvas
+                    .iter()
+                    .flat_map(|t| t.cols.iter().map(move |c| (t.name.clone(), c.clone())))
+                    .map(|(tn, c)| (format!("{tn}.{c}"), format!("{tn}.{c}")))
+                    .collect();
                 let mut remove = None;
                 for (i, f) in self.vq_filters.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt(format!("vf_col_{i}"))
-                            .selected_text(&f.col)
-                            .width(170.0)
+                            .selected_text(f.col.clone())
+                            .width(200.0)
                             .show_ui(ui, |ui| {
-                                for (c, _) in &self.vq_cols {
-                                    ui.selectable_value(&mut f.col, c.clone(), c);
+                                for (v, label) in &options {
+                                    ui.selectable_value(&mut f.col, v.clone(), label);
                                 }
                             });
                         egui::ComboBox::from_id_salt(format!("vf_op_{i}"))
-                            .selected_text(&f.op)
+                            .selected_text(f.op.clone())
                             .width(130.0)
                             .show_ui(ui, |ui| {
                                 for op in OPS {
@@ -770,11 +1146,10 @@ impl App {
                             let w = (ui.available_width() - 30.0).max(60.0);
                             ui.add_sized(
                                 [w, 24.0],
-                                egui::TextEdit::singleline(&mut f.val)
-                                    .hint_text("valeur…"),
+                                egui::TextEdit::singleline(&mut f.val).hint_text("valeur…"),
                             );
                         });
-                        if ui.button("✕").clicked() {
+                        if ui.button("×").clicked() {
                             remove = Some(i);
                         }
                     });
@@ -782,13 +1157,15 @@ impl App {
                 if let Some(i) = remove {
                     self.vq_filters.remove(i);
                 }
-                if ui.button("➕ Ajouter un filtre").clicked() {
-                    let col = self.vq_cols.first().map(|(c, _)| c.clone()).unwrap_or_default();
-                    self.vq_filters.push(Filter {
-                        col,
-                        op: "=".into(),
-                        val: String::new(),
-                    });
+                if ui.button("+ Ajouter un filtre").clicked() {
+                    let col = self
+                        .canvas
+                        .first()
+                        .and_then(|t| t.cols.first())
+                        .map(|c| format!("{}.{}", self.canvas[0].name, c))
+                        .unwrap_or_default();
+                    self.vq_filters
+                        .push(Filter { col, op: "=".into(), val: String::new() });
                 }
             });
 
@@ -799,22 +1176,25 @@ impl App {
                     ui.label("Trier par :");
                     let cur = self.vq_order.clone().unwrap_or_else(|| "—".into());
                     egui::ComboBox::from_id_salt("vq_order")
-                        .selected_text(cur.clone())
+                        .selected_text(cur)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.vq_order, None, "—");
-                            for (c, _) in &self.vq_cols {
-                                ui.selectable_value(
-                                    &mut self.vq_order,
-                                    Some(c.clone()),
-                                    c,
-                                );
+                            for t in &self.canvas {
+                                for c in &t.cols {
+                                    let v = format!("{}.{}", t.name, c);
+                                    ui.selectable_value(&mut self.vq_order, Some(v.clone()), &v);
+                                }
                             }
                         });
                     let tri_label = if self.vq_asc { "▲ croissant" } else { "▼ décroissant" };
                     ui.toggle_value(&mut self.vq_asc, tri_label);
                     ui.separator();
                     ui.label("Limiter à");
-                    ui.add(egui::DragValue::new(&mut self.vq_limit).range(1..=100000).suffix(" lignes"));
+                    ui.add(
+                        egui::DragValue::new(&mut self.vq_limit)
+                            .range(1..=100000)
+                            .suffix(" lignes"),
+                    );
                 });
             });
 
@@ -822,14 +1202,14 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let run = ui.add(
-                    egui::Button::new(egui::RichText::new("▶  Exécuter").size(16.0))
+                    egui::Button::new(egui::RichText::new("Exécuter").size(16.0))
                         .fill(egui::Color32::from_rgb(30, 110, 70))
                         .min_size(egui::vec2(140.0, 32.0)),
                 );
                 if run.clicked() {
                     self.run_visual();
                 }
-                if ui.button("💾 Exporter CSV").clicked() {
+                if ui.button("Exporter CSV").clicked() {
                     if let Some(Ok((res, _))) = &self.vq_res {
                         export_csv(&res.cols, &res.rows);
                     }
@@ -846,7 +1226,7 @@ impl App {
             if let Some(res) = self.vq_res.clone() {
                 ui.separator();
                 match res {
-                    Ok((r, msg)) => show_result(ui, &r, Some(&msg)),
+                    Ok((r, msg)) => show_result_scroll(ui, &r, Some(&msg)),
                     Err(e) => show_error(ui, &e),
                 }
             }
@@ -872,11 +1252,11 @@ impl App {
 
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.heading("✏️  Éditeur SQL");
+                ui.heading("Éditeur SQL");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("▶  Exécuter  (Ctrl+Entrée)").size(15.0))
+                            egui::Button::new(egui::RichText::new("Exécuter  (Ctrl+Entrée)").size(15.0))
                                 .fill(egui::Color32::from_rgb(30, 110, 70)),
                         )
                         .clicked()
@@ -917,10 +1297,7 @@ impl App {
             if let Some(res) = self.sql_res.clone() {
                 ui.separator();
                 match res {
-                    Ok((r, msg)) => {
-                        let mut msg = msg;
-                        show_result_scroll(ui, &r, Some(&mut msg));
-                    }
+                    Ok((r, msg)) => show_result_scroll(ui, &r, Some(msg.as_str())),
                     Err(e) => show_error(ui, &e),
                 }
             }
@@ -973,9 +1350,9 @@ fn show_result(ui: &mut egui::Ui, res: &QResult, msg: Option<&str>) {
         });
 }
 
-fn show_result_scroll(ui: &mut egui::Ui, res: &QResult, msg: Option<&mut String>) {
+fn show_result_scroll(ui: &mut egui::Ui, res: &QResult, msg: Option<&str>) {
     if let Some(m) = msg {
-        ui.label(egui::RichText::new(m.as_str()).color(egui::Color32::from_rgb(120, 200, 140)));
+        ui.label(egui::RichText::new(m).color(egui::Color32::from_rgb(120, 200, 140)));
     }
     if res.cols.is_empty() {
         return;
@@ -1019,13 +1396,20 @@ fn show_error(ui: &mut egui::Ui, e: &str) {
         .inner_margin(8.0)
         .corner_radius(6.0)
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(format!("✗ {e}")).color(egui::Color32::from_rgb(255, 170, 170)));
+            ui.label(egui::RichText::new(format!("[ERREUR] {e}")).color(egui::Color32::from_rgb(255, 170, 170)));
         });
 }
 
 // ---------------------------------------------------------------------------
 // Divers
 // ---------------------------------------------------------------------------
+
+fn split_qualified(s: &str) -> (String, String) {
+    match s.rsplit_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (String::new(), s.to_string()),
+    }
+}
 
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
@@ -1105,5 +1489,240 @@ impl IfSelected for egui::Button<'_> {
         } else {
             self
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    /// Base de test avec deux XML importés (dossier unique par test : ils
+    /// s'exécutent en parallèle)
+    fn base_db() -> Db {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "massar_kittest_{}",
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let db = Db::open(dir.join("test.db")).unwrap();
+        let xml = br##"<clients>
+          <client id="1"><nom>Fall</nom>
+            <commande montant="99"><article><qte>3</qte></article></commande>
+          </client>
+          <client id="2"><nom>Sene</nom></client>
+        </clients>"##;
+        import_xml(&db.conn, xml).unwrap();
+        db
+    }
+
+    macro_rules! kittest_harness {
+        () => {{
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .build_eframe(|cc| App::new(cc));
+            // Isolation : notre propre base, pas celle de l'utilisateur
+            let db = base_db();
+            let app = harness.state_mut();
+            app.db = Some(db);
+            app.refresh_tables();
+            app.tab = Tab::Visuel;
+            harness
+        }};
+    }
+
+    /// App (sans interface) pour tester le générateur SQL visuel
+    fn base_app() -> App {
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+        app.db = Some(base_db());
+        app.refresh_tables();
+        app.add_table_to_canvas("client");
+        app.add_table_to_canvas("commande");
+        for t in &mut app.canvas {
+            t.checked = vec![true; t.cols.len()];
+        }
+        app.joins.push(CvJoin {
+            a: ("commande".into(), "_parent_id".into()),
+            b: ("client".into(), "_id".into()),
+        });
+        app
+    }
+
+    #[test]
+    fn test_kittest_drag_table_sur_canevas() {
+        let mut harness = kittest_harness!();
+        harness.run_steps(12);
+
+        // L'élément de la table "client" dans la liste de droite
+        let item = harness.get_by_label_contains("client");
+        let start = item.rect().center();
+        let target = egui::pos2(480.0, 250.0); // canevas
+
+        harness.drag_at(start);
+        harness.step();
+        harness.hover_at(start + egui::vec2(-60.0, 0.0));
+        harness.step();
+        harness.hover_at(target);
+        harness.step();
+        harness.drop_at(target);
+        harness.run_steps(12);
+
+        assert!(
+            harness.state().canvas.iter().any(|t| t.name == "client"),
+            "la table doit être sur le canevas — status: {:?}",
+            harness.state().status
+        );
+    }
+
+    #[test]
+    fn test_kittest_liaison_deux_tables() {
+        let mut harness = kittest_harness!();
+        harness.run_steps(12);
+        let target1 = egui::pos2(380.0, 240.0);
+        let target2 = egui::pos2(640.0, 240.0);
+
+        for (label, target) in [("client", target1), ("commande", target2)] {
+            let item = harness.get_by_label_contains(label);
+            let start = item.rect().center();
+            harness.drag_at(start);
+            harness.step();
+            let mid = (start.to_vec2() + target.to_vec2()).to_pos2() / 2.0;
+            harness.hover_at(mid);
+            harness.step();
+            harness.hover_at(target);
+            harness.step();
+            harness.drop_at(target);
+            harness.run_steps(12);
+        }
+        assert_eq!(harness.state().canvas.len(), 2);
+
+        // Tracer une liaison : colonne "_parent_id" de commande -> "_id" de client
+        let mut parents: Vec<_> = harness.get_all_by_label_contains("_parent_id").collect();
+        let mut ids: Vec<_> = harness.get_all_by_label_contains("_id").collect();
+        parents.sort_by(|a, b| {
+            let (ra, rb) = (a.rect(), b.rect());
+            ra.top().total_cmp(&rb.top()).then(ra.left().total_cmp(&rb.left()))
+        });
+        ids.sort_by(|a, b| {
+            let (ra, rb) = (a.rect(), b.rect());
+            ra.top().total_cmp(&rb.top()).then(ra.left().total_cmp(&rb.left()))
+        });
+        // commande est la fenêtre la plus à droite
+        let src = parents.last().unwrap().rect().center();
+        let dst = ids.first().unwrap().rect().center();
+        harness.drag_at(src);
+        harness.step();
+        harness.hover_at((src.to_vec2() + dst.to_vec2()).to_pos2() / 2.0);
+        harness.step();
+        harness.hover_at(dst);
+        harness.step();
+        harness.drop_at(dst);
+        harness.run_steps(12);
+
+        let app = harness.state();
+        assert!(
+            app.joins.iter().any(|j| {
+                (j.a.0 == "commande" && j.a.1 == "_parent_id" && j.b.0 == "client" && j.b.1 == "_id")
+                    || (j.b.0 == "commande" && j.b.1 == "_parent_id" && j.a.0 == "client" && j.a.1 == "_id")
+            }),
+            "liaison attendue"
+        );
+        let sql = app.build_visual_sql();
+        assert!(
+            sql.contains("LEFT JOIN \"commande\" ON \"commande\".\"_parent_id\" = \"client\".\"_id\""),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn test_kittest_deplacer_boite_et_cocher_colonne() {
+        let mut harness = kittest_harness!();
+        harness.run_steps(12);
+        // poser les 2 tables par clic simple
+        for label in ["client", "commande"] {
+            harness.get_by_label_contains(label).click();
+            harness.run_steps(12);
+        }
+        // cocher "nom" de client en cliquant sur son libellé
+        let mut noms: Vec<_> = harness
+            .get_all_by_label_contains("nom")
+            .filter(|n| n.rect().center().x < 800.0)
+            .collect();
+        noms.sort_by(|a, b| {
+            a.rect().top().total_cmp(&b.rect().top()).then(a.rect().left().total_cmp(&b.rect().left()))
+        });
+        noms.first().unwrap().click();
+        harness.run_steps(12);
+        {
+            let app = harness.state();
+            let cli = app.canvas.iter().find(|t| t.name == "client").unwrap();
+            let nom = cli.cols.iter().position(|c| c == "nom").unwrap();
+            assert!(cli.checked[nom], "colonne nom cochée");
+        }
+        // déplacer la boîte commande par sa barre de titre (fenêtre egui native)
+        let mut titles: Vec<_> = harness
+            .get_all_by_label_contains("commande")
+            .filter(|n| n.rect().center().x < 800.0)
+            .collect();
+        titles.sort_by(|a, b| {
+            a.rect().top().total_cmp(&b.rect().top()).then(a.rect().left().total_cmp(&b.rect().left()))
+        });
+        let t0 = titles[0].rect().center();
+        let dest = egui::pos2(t0.x - 120.0, t0.y + 40.0);
+        harness.drag_at(t0);
+        harness.step();
+        harness.hover_at((t0.to_vec2() + dest.to_vec2()).to_pos2() / 2.0);
+        harness.step();
+        harness.hover_at(dest);
+        harness.step();
+        harness.drop_at(dest);
+        harness.run_steps(12);
+        let app = harness.state();
+        let cmd = app.canvas.iter().find(|t| t.name == "commande").unwrap();
+        assert!(
+            (cmd.pos - egui::vec2(16.0 + 215.0, 34.0)).length() > 60.0,
+            "la boîte doit s'être déplacée depuis sa position de départ, pos={:?}",
+            cmd.pos
+        );
+    }
+
+    #[test]
+    fn test_visual_sql_avec_liaison() {
+        let app = base_app();
+        let sql = app.build_visual_sql();
+        assert!(sql.starts_with("SELECT"));
+        assert!(sql.contains("FROM \"client\""), "{sql}");
+        assert!(
+            sql.contains("LEFT JOIN \"commande\" ON \"commande\".\"_parent_id\" = \"client\".\"_id\""),
+            "{sql}"
+        );
+        assert!(sql.contains("\"client\".\"nom\" AS \"client.nom\""), "{sql}");
+        assert!(sql.ends_with("LIMIT 1000"), "{sql}");
+    }
+
+    #[test]
+    fn test_visual_sql_filtre_et_tri() {
+        let mut app = base_app();
+        app.vq_filters.push(Filter {
+            col: "commande.montant".into(),
+            op: ">".into(),
+            val: "1000".into(),
+        });
+        app.vq_order = Some("client.nom".into());
+        app.vq_asc = false;
+        let sql = app.build_visual_sql();
+        assert!(sql.contains("WHERE \"commande\".\"montant\" > 1000"), "{sql}");
+        assert!(sql.contains("ORDER BY \"client\".\"nom\" DESC"), "{sql}");
+    }
+
+    #[test]
+    fn test_visual_sql_croise_sans_liaison() {
+        let mut app = base_app();
+        app.joins.clear();
+        let sql = app.build_visual_sql();
+        assert!(sql.contains("CROSS JOIN \"commande\""), "{sql}");
     }
 }
