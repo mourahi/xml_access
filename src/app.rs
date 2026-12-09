@@ -751,13 +751,23 @@ impl App {
                 let mut click = None;
                 for t in &self.tables {
                     let label = format!("{}  ({})  ·{}col", t.name, fmt_i(t.rows), t.cols);
-                    if ui
-                        .add(
-                            egui::Button::selectable(self.sel_table.as_deref() == Some(&t.name), label)
-                                .truncate(),
-                        )
-                        .clicked()
-                    {
+                    let mut resp = ui.add(
+                        egui::Button::selectable(self.sel_table.as_deref() == Some(&t.name), label)
+                            .truncate(),
+                    );
+                    // Au survol : la liste des colonnes de la table
+                    if resp.hovered() {
+                        if let Some(db) = &self.db {
+                            let cols = db.columns(&t.name);
+                            let tip = if cols.is_empty() {
+                                "(aucune colonne)".to_string()
+                            } else {
+                                format!("{} :\n{}", t.name, cols.join("\n"))
+                            };
+                            resp = resp.on_hover_text(tip);
+                        }
+                    }
+                    if resp.clicked() {
                         click = Some(t.name.clone());
                     }
                 }
@@ -845,7 +855,19 @@ impl App {
                         let btn = egui::Button::selectable(on_canvas, label)
                             .sense(egui::Sense::click_and_drag())
                             .min_size(egui::vec2(ui.available_width(), 26.0));
-                        let resp = ui.add(btn);
+                        let mut resp = ui.add(btn);
+                        // Au survol : la liste des colonnes de la table
+                        if resp.hovered() {
+                            if let Some(db) = &self.db {
+                                let cols = db.columns(&t.name);
+                                let tip = if cols.is_empty() {
+                                    "(aucune colonne)".to_string()
+                                } else {
+                                    format!("{} :\n{}", t.name, cols.join("\n"))
+                                };
+                                resp = resp.on_hover_text(tip);
+                            }
+                        }
                         if resp.drag_started() {
                             egui::DragAndDrop::set_payload(ctx, TablePayload(t.name.clone()));
                         }
