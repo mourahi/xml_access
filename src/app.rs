@@ -108,7 +108,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Police de repli pour l'arabe (formes de présentation)
+        load_arabic_font(&cc.egui_ctx);
         let mut app = Self {
             db: None,
             tab: Tab::Import,
@@ -1538,37 +1540,43 @@ fn show_result(ui: &mut egui::Ui, res: &QResult, msg: Option<&str>) {
         return;
     }
     ui.add_space(4.0);
-    let builder = TableBuilder::new(ui)
-        .striped(true)
-        .resizable(true)
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .auto_shrink(false);
-    let mut builder = builder;
-    for _ in &res.cols {
-        builder = builder.column(Column::initial(150.0).at_least(40.0).resizable(true));
-    }
-    builder
-        .header(22.0, |mut h| {
-            for c in &res.cols {
-                h.col(|ui| {
-                    ui.strong(c.clone());
-                });
-            }
-        })
-        .body(|mut body| {
-            for row in &res.rows {
-                body.row(20.0, |mut cells| {
-                    for v in row {
-                        cells.col(|ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(v.clone()).monospace())
-                                    .truncate(),
-                            );
-                        });
-                    }
-                });
-            }
-        });
+    let table_ui = |ui: &mut egui::Ui| {
+        let mut builder = TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .auto_shrink(false);
+        for _ in &res.cols {
+            builder = builder.column(Column::initial(150.0).at_least(40.0).resizable(true));
+        }
+        builder
+            .header(22.0, |mut h| {
+                for c in &res.cols {
+                    h.col(|ui| {
+                        ui.strong(c.clone());
+                    });
+                }
+            })
+            .body(|mut body| {
+                for row in &res.rows {
+                    body.row(20.0, |mut cells| {
+                        for v in row {
+                            cells.col(|ui| {
+                                let shown = crate::arabic::shaped(v);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(shown).monospace())
+                                        .truncate(),
+                                );
+                            });
+                        }
+                    });
+                }
+            });
+    };
+    // Défilement horizontal quand le tableau est plus large que l'écran
+    egui::ScrollArea::horizontal()
+        .id_salt("result_h")
+        .show(ui, table_ui);
 }
 
 fn show_result_scroll(ui: &mut egui::Ui, res: &QResult, msg: Option<&str>) {
@@ -1579,36 +1587,43 @@ fn show_result_scroll(ui: &mut egui::Ui, res: &QResult, msg: Option<&str>) {
         return;
     }
     ui.add_space(4.0);
-    let mut builder = TableBuilder::new(ui)
-        .striped(true)
-        .resizable(true)
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .vscroll(true);
-    for _ in &res.cols {
-        builder = builder.column(Column::initial(150.0).at_least(40.0).resizable(true));
-    }
-    builder
-        .header(22.0, |mut h| {
-            for c in &res.cols {
-                h.col(|ui| {
-                    ui.strong(c.clone());
-                });
-            }
-        })
-        .body(|mut body| {
-            for row in &res.rows {
-                body.row(20.0, |mut cells| {
-                    for v in row {
-                        cells.col(|ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(v.clone()).monospace())
-                                    .truncate(),
-                            );
-                        });
-                    }
-                });
-            }
-        });
+    let table_ui = |ui: &mut egui::Ui| {
+        let mut builder = TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .vscroll(true);
+        for _ in &res.cols {
+            builder = builder.column(Column::initial(150.0).at_least(40.0).resizable(true));
+        }
+        builder
+            .header(22.0, |mut h| {
+                for c in &res.cols {
+                    h.col(|ui| {
+                        ui.strong(c.clone());
+                    });
+                }
+            })
+            .body(|mut body| {
+                for row in &res.rows {
+                    body.row(20.0, |mut cells| {
+                        for v in row {
+                            cells.col(|ui| {
+                                let shown = crate::arabic::shaped(v);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(shown).monospace())
+                                        .truncate(),
+                                );
+                            });
+                        }
+                    });
+                }
+            });
+    };
+    // Défilement horizontal quand le tableau est plus large que l'écran
+    egui::ScrollArea::horizontal()
+        .id_salt("result_h")
+        .show(ui, table_ui);
 }
 
 fn show_error(ui: &mut egui::Ui, e: &str) {
@@ -1693,6 +1708,31 @@ fn format_criteria(op: &str, val: &str) -> String {
         "≤" => format!("≤ {val}"),
         other => format!("{other} {val}"),
     }
+}
+
+/// Charge une police arabe (contenant les formes de présentation U+FE70..)
+/// comme police de repli, pour que le texte arabe s'affiche dans toute
+/// l'interface. Cherche Amiri puis Noto Kufi Arabic sur le système.
+fn load_arabic_font(ctx: &egui::Context) {
+    let candidates = [
+        "/usr/share/fonts/amiri-fonts/Amiri-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoKufiArabic-Regular.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidKufi-Regular.ttf",
+        "/usr/share/fonts/truetype/amiri/Amiri-Regular.ttf",
+    ];
+    let Some(path) = candidates.iter().find(|p| std::path::Path::new(p).exists()) else {
+        return;
+    };
+    let Ok(data) = std::fs::read(path) else { return };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "arabic".into(),
+        egui::FontData::from_owned(data).into(),
+    );
+    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(fam).or_default().push("arabic".into());
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn fmt_i(n: i64) -> String {
