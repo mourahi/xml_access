@@ -192,11 +192,9 @@ impl App {
         }
 
         // GROUP BY / agrégats (ligne « Regroupement » de la grille)
-        let has_agg = self
-            .vq_group
-            .values()
-            .any(|op| !op.is_empty() && op != "Regroupement");
-        if has_agg && !sels.is_empty() {
+        // Regroupement dès qu'au moins une opération est choisie dans la ligne « Regroupement »
+        let grouped = self.vq_group.values().any(|op| !op.is_empty());
+        if grouped && !sels.is_empty() {
             // Refaire le SELECT avec les expressions d'agrégat
             let mut sels2 = Vec::new();
             let mut groups = Vec::new();
