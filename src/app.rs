@@ -166,6 +166,32 @@ impl App {
         self.db = Some(db);
     }
 
+    /// Ligne de la liste des tables — utilisée telle quelle dans l'onglet
+    /// Données et dans l'onglet Requête visuelle (même libellé, même widget,
+    /// même infobulle des colonnes au survol).
+    fn table_list_row(&self, ui: &mut egui::Ui, t: &TableInfo, selected: bool) -> egui::Response {
+        let label = format!("{}  ({})  ·{}col", t.name, fmt_i(t.rows), t.cols);
+        let mut resp = ui.add(
+            egui::Button::selectable(selected, label)
+                .sense(egui::Sense::click_and_drag())
+                .truncate()
+                .min_size(egui::vec2(ui.available_width(), 26.0)),
+        );
+        // Au survol : la liste des colonnes de la table
+        if resp.hovered() {
+            if let Some(db) = &self.db {
+                let cols = db.columns(&t.name);
+                let tip = if cols.is_empty() {
+                    "(aucune colonne)".to_string()
+                } else {
+                    format!("{} :\n{}", t.name, cols.join("\n"))
+                };
+                resp = resp.on_hover_text(tip);
+            }
+        }
+        resp.on_hover_cursor(egui::CursorIcon::Grab)
+    }
+
     fn refresh_tables(&mut self) {
         if let Some(db) = &self.db {
             match db.tables() {
@@ -778,23 +804,8 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut click = None;
                 for t in &self.tables {
-                    let label = format!("{}  ({})  ·{}col", t.name, fmt_i(t.rows), t.cols);
-                    let mut resp = ui.add(
-                        egui::Button::selectable(self.sel_table.as_deref() == Some(&t.name), label)
-                            .truncate(),
-                    );
-                    // Au survol : la liste des colonnes de la table
-                    if resp.hovered() {
-                        if let Some(db) = &self.db {
-                            let cols = db.columns(&t.name);
-                            let tip = if cols.is_empty() {
-                                "(aucune colonne)".to_string()
-                            } else {
-                                format!("{} :\n{}", t.name, cols.join("\n"))
-                            };
-                            resp = resp.on_hover_text(tip);
-                        }
-                    }
+                    let selected = self.sel_table.as_deref() == Some(t.name.as_str());
+                    let resp = self.table_list_row(ui, t, selected);
                     if resp.clicked() {
                         click = Some(t.name.clone());
                     }
@@ -872,37 +883,14 @@ impl App {
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for t in self.tables.clone() {
-                        // Libellé identique à l'onglet Données
-                        let label = format!(
-                            "{}  ({})  ·{}col",
-                            t.name,
-                            fmt_i(t.rows),
-                            t.cols
-                        );
-                        let on_canvas = self.canvas.iter().any(|c| c.name == t.name);
-                        let btn = egui::Button::selectable(on_canvas, label)
-                            .sense(egui::Sense::click_and_drag())
-                            .min_size(egui::vec2(ui.available_width(), 26.0));
-                        let mut resp = ui.add(btn);
-                        // Au survol : la liste des colonnes de la table
-                        if resp.hovered() {
-                            if let Some(db) = &self.db {
-                                let cols = db.columns(&t.name);
-                                let tip = if cols.is_empty() {
-                                    "(aucune colonne)".to_string()
-                                } else {
-                                    format!("{} :\n{}", t.name, cols.join("\n"))
-                                };
-                                resp = resp.on_hover_text(tip);
-                            }
-                        }
+                        let selected = self.canvas.iter().any(|c| c.name == t.name);
+                        let resp = self.table_list_row(ui, &t, selected);
                         if resp.drag_started() {
                             egui::DragAndDrop::set_payload(ctx, TablePayload(t.name.clone()));
                         }
                         if resp.clicked() {
                             self.add_table_to_canvas(&t.name);
                         }
-                        resp.on_hover_cursor(egui::CursorIcon::Grab);
                     }
                 });
             });
