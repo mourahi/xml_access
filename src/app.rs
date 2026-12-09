@@ -873,13 +873,17 @@ impl App {
         }
 
         // ---------------- Liste des tables (droite) ----------------
-        egui::SidePanel::right("vq_tables")
+        // Liste des tables à gauche, identique à celle de l'onglet Données
+        egui::SidePanel::left("vq_tables")
             .resizable(true)
             .min_width(170.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.heading("  Tables");
-                ui.weak("Glissez une table vers le canevas, ou cliquez pour l'ajouter.");
+                if ui.button("Actualiser").clicked() {
+                    self.refresh_tables();
+                    self.table_dirty = true;
+                }
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for t in self.tables.clone() {

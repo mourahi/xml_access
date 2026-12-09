@@ -335,7 +335,44 @@ fn insert(conn: &Connection, reg: &Registry, elem: &Node, parent_id: Option<i64>
 }
 
 /// Importe un fichier XML dans la base. Retourne (tables créées, nb de lignes insérées).
+/// Supprime les tables parasites créées par les anciennes versions de
+/// l'importeur (colonnes exactement _id, _parent_id, space — issue de
+/// l'attribut réservé xml:space traité à tort comme une colonne).
+fn drop_junk_tables(conn: &Connection) {
+    let mut stmt = match conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+    ) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let names: Vec<String> = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+        Err(_) => return,
+    };
+    drop(stmt);
+    for name in names {
+        let mut stmt = match conn.prepare(&format!("PRAGMA table_info(\"{name}\")")) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let cols: Vec<String> = match stmt.query_map([], |r| r.get::<_, String>(1)) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => continue,
+        };
+        drop(stmt);
+        if cols == ["_id", "_parent_id", "space"] {
+            let _ = conn.execute(
+                &format!("DROP TABLE \"{}\"", name.replace('"', "\"\"")),
+                [],
+            );
+        }
+    }
+}
+
 pub fn import_xml(conn: &Connection, content: &[u8]) -> Result<(Vec<String>, usize), String> {
+    // Réparer une base importée avec une ancienne version
+    drop_junk_tables(conn);
+
     let root = parse_xml(content)?;
 
     // La racine devient une table seulement si elle porte des attributs,
@@ -467,6 +504,29 @@ mod tests {
         assert_eq!(tables, vec!["racine", "item"]);
         let (res, _) = db.run_sql("SELECT tag, n FROM item", 100).unwrap();
         assert_eq!(res.rows[0], vec!["x | y", "3"]);
+    }
+
+    #[test]
+    fn test_tables_parasites_nettoyees() {
+        let db = mem_db();
+        // Table parasite créée par une ancienne version de l'importeur
+        db.conn
+            .execute(
+                "CREATE TABLE \"CIN\" (_id INTEGER, _parent_id INTEGER, space TEXT)",
+                [],
+            )
+            .unwrap();
+        // Une table légitime ne doit PAS être touchée
+        db.conn
+            .execute("CREATE TABLE eleve (_id INTEGER, _parent_id INTEGER, nom TEXT)", [])
+            .unwrap();
+        import_xml(&db.conn, b"<r><eleve><nom>Test</nom></eleve></r>").unwrap();
+        let (res, _) = db
+            .run_sql("SELECT name FROM sqlite_master WHERE type='table'", 50)
+            .unwrap();
+        let tables: Vec<&str> = res.rows.iter().map(|r| r[0].as_str()).collect();
+        assert!(!tables.contains(&"CIN"), "tables: {tables:?}");
+        assert!(tables.contains(&"eleve"), "tables: {tables:?}");
     }
 
     #[test]
