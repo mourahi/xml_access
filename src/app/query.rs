@@ -330,10 +330,37 @@ impl App {
         self.vq_rx = Some(rx);
         self.vq_running = true;
         self.status = "Exécution de la requête…".into();
+        // Colonnes de liaison : on créera les index manquants avant d'exécuter
+        let names: Vec<String> = db.tables().map(|ts| ts.into_iter().map(|t| t.0).collect()).unwrap_or_default();
+        let mut jc: Vec<(String, String)> = Vec::new();
+        for j in &self.joins {
+            for k in [j.a.clone(), j.b.clone()] {
+                if names.iter().any(|n| n == &k.0) && !jc.contains(&k) {
+                    jc.push(k);
+                }
+            }
+        }
         std::thread::spawn(move || {
             let res = (|| {
                 let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
-                crate::db::run_sql_conn(&conn, &sql, limit)
+                // Index sur les colonnes de liaison (une seule fois par colonne)
+                let mut idx_ok = 0usize;
+                for (t, c) in &jc {
+                    let safe: String = t.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
+                    let safe_c: String = c.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
+                    let stmt = format!(
+                        "CREATE INDEX IF NOT EXISTS \"idx_{}_{}\" ON {}({})",
+                        safe,
+                        safe_c,
+                        crate::db::quote_ident(t),
+                        crate::db::quote_ident(c)
+                    );
+                    if conn.execute_batch(&stmt).is_ok() {
+                        idx_ok += 1;
+                    }
+                }
+                let (res, msg) = crate::db::run_sql_conn(&conn, &sql, limit)?;
+                Ok((res, format!("{} · index de liaison vérifiés : {}", msg, idx_ok)))
             })();
             let _ = tx.send(res);
         });
