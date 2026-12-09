@@ -92,7 +92,46 @@ impl App {
         } else {
             sels.join(", ")
         };
-        let mut sql = format!("SELECT {select}\nFROM {}", q(&self.canvas[0].name));
+        // Avec un regroupement sans agrégat, on peut dédupliquer chaque table
+        // (clés de liaison + colonnes cochées) : le résultat est identique et la
+        // jointure n'explose plus en millions de lignes.
+        let grouped_pur = self.vq_group.values().any(|op| !op.is_empty())
+            && !self
+                .vq_group
+                .values()
+                .any(|op| !op.is_empty() && op != "Regroupement")
+            && !sels.is_empty();
+        let mut refs: std::collections::BTreeMap<String, String> = Default::default();
+        for t in &self.canvas {
+            if !grouped_pur {
+                refs.insert(t.name.clone(), q(&t.name));
+                continue;
+            }
+            let mut cols: Vec<String> = Vec::new();
+            for j in &self.joins {
+                if j.a.0 == t.name && !cols.contains(&j.a.1) {
+                    cols.push(j.a.1.clone());
+                }
+                if j.b.0 == t.name && !cols.contains(&j.b.1) {
+                    cols.push(j.b.1.clone());
+                }
+            }
+            for (c, on) in t.cols.iter().zip(&t.checked) {
+                if *on && !cols.contains(c) {
+                    cols.push(c.clone());
+                }
+            }
+            if cols.is_empty() {
+                refs.insert(t.name.clone(), q(&t.name));
+            } else {
+                let cl = cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+                refs.insert(
+                    t.name.clone(),
+                    format!("(SELECT DISTINCT {} FROM {}) AS {}", cl, q(&t.name), q(&t.name)),
+                );
+            }
+        }
+        let mut sql = format!("SELECT {select}\nFROM {}", refs[&self.canvas[0].name]);
 
         // JOINs : on part de la 1re table et on attache les tables reliées
         let mut included: Vec<String> = vec![self.canvas[0].name.clone()];
@@ -137,7 +176,7 @@ impl App {
                     sql.push_str(&format!(
                         "\n{} {} ON {}",
                         kind.sql(),
-                        q(&t.name),
+                        refs[&t.name],
                         cond
                     ));
                 }
@@ -146,7 +185,7 @@ impl App {
         }
         // Tables non reliées : produit cartésien
         for ti in rest {
-            sql.push_str(&format!("\nCROSS JOIN {}", q(&self.canvas[ti].name)));
+            sql.push_str(&format!("\nCROSS JOIN {}", refs[&self.canvas[ti].name]));
         }
 
         // WHERE
@@ -343,6 +382,9 @@ impl App {
         std::thread::spawn(move || {
             let res = (|| {
                 let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+                let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+                let _ = conn.pragma_update(None, "cache_size", -200_000);
+                let _ = conn.pragma_update(None, "mmap_size", 1_073_741_824);
                 // Index sur les colonnes de liaison (une seule fois par colonne)
                 let mut idx_ok = 0usize;
                 for (t, c) in &jc {

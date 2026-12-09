@@ -555,6 +555,20 @@ mod tests {
     }
 
     #[test]
+    fn test_regroupement_sous_requetes_distinct() {
+        let app = base_app();
+        let mut app = app;
+        app.add_table_to_canvas("client");
+        app.vq_group.insert("client.id".into(), "Regroupement".into());
+        let sql = app.build_visual_sql();
+        assert!(
+            sql.contains("SELECT DISTINCT"),
+            "sous-requête DISTINCT attendue dans :\n{sql}"
+        );
+        assert!(sql.contains("GROUP BY"), "GROUP BY attendu dans :\n{sql}");
+    }
+
+    #[test]
     fn test_regroupement_sql() {
         let app = base_app();
         let mut app = app;
