@@ -400,9 +400,9 @@ impl App {
                                 self.joins.push(CvJoin {
                                     a: (pay.table.clone(), pay.col.clone()),
                                     b: (t.clone(), c.clone()),
-                                    kind: JoinKind::Interne,
+                                    kind: JoinKind::Gauche,
                                 });
-                                self.status = format!("Liaison {} → {} créée.", pay.col, c);
+                                self.status = format!("Liaison {} → {} créée (tous à gauche).", pay.col, c);
                             }
                         }
                     }
