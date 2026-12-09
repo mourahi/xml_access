@@ -997,41 +997,53 @@ impl App {
                                     egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(225, 227, 232)),
                                 );
                                 for (i, c) in t.cols.clone().into_iter().enumerate() {
-                                    let mut lab = ui.add_sized(
-                                        [ui.available_width(), 16.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(c.clone())
-                                                .monospace()
-                                                .strong()
-                                                .color(if t.checked[i] {
-                                                    egui::Color32::from_rgb(20, 20, 25)
-                                                } else {
-                                                    egui::Color32::from_rgb(110, 115, 125)
-                                                })
-                                                .size(12.0),
-                                        )
-                                        .sense(egui::Sense::click_and_drag())
-                                        .wrap_mode(egui::TextWrapMode::Truncate),
-                                    );
-                                    if lab.drag_started() {
-                                        egui::DragAndDrop::set_payload(
-                                            ctx,
-                                            JoinPayload { table: t.name.clone(), col: c.clone() },
+                                    // Case à cocher + nom de colonne, aligné à gauche
+                                    let mut row = ui.horizontal(|ui| {
+                                        let mut on = t.checked[i];
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            t.checked[i] = on;
+                                        }
+                                        let lab = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(c.clone())
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(if t.checked[i] {
+                                                        egui::Color32::from_rgb(20, 20, 25)
+                                                    } else {
+                                                        egui::Color32::from_rgb(110, 115, 125)
+                                                    })
+                                                    .size(12.0),
+                                            )
+                                            .sense(egui::Sense::click_and_drag())
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
                                         );
+                                        if lab.drag_started() {
+                                            egui::DragAndDrop::set_payload(
+                                                ctx,
+                                                JoinPayload { table: t.name.clone(), col: c.clone() },
+                                            );
+                                        }
+                                        if lab.clicked() {
+                                            t.checked[i] = !t.checked[i];
+                                        }
+                                        lab.on_hover_cursor(egui::CursorIcon::Crosshair);
+                                    });
+                                    // occuper toute la largeur pour les liaisons
+                                    let avail = ui.available_width();
+                                    if row.response.rect.width() < avail {
+                                        row.response.rect.max.x = row.response.rect.max.x + avail
+                                            - row.response.rect.width();
                                     }
-                                    if lab.clicked() {
-                                        t.checked[i] = !t.checked[i];
-                                    }
-                                    lab = lab.on_hover_cursor(egui::CursorIcon::Crosshair);
                                     // fin de ligne fine, comme dans Access
-                                    let lr = lab.rect;
+                                    let lr = row.response.rect;
                                     ui.painter().hline(
                                         lr.left()..=lr.right(),
                                         lr.bottom(),
                                         egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(225, 227, 232)),
                                     );
                                     // rect complet de la ligne pour les liaisons et le dépôt
-                                    col_rects.push(((t.name.clone(), c.clone()), lab.rect));
+                                    col_rects.push(((t.name.clone(), c.clone()), lr));
                                 }
                             });
                     });
