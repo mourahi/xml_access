@@ -4,6 +4,7 @@ use eframe::egui;
 
 impl App {
     pub(crate) fn ui_import(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if self.db.is_none() {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
@@ -22,7 +23,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.new_db();
+                    self.new_db(&ctx);
                 }
                 ui.add_space(8.0);
                 if ui
@@ -34,7 +35,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.open_db();
+                    self.open_db(&ctx);
                 }
             });
             return;
@@ -48,10 +49,10 @@ impl App {
                     ui.heading("🗄  Base de données");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(db_open, egui::Button::new("📂 Ouvrir…")).clicked() {
-                            self.open_db();
+                            self.open_db(&ctx);
                         }
                         if ui.add_enabled(db_open, egui::Button::new("🆕 Nouvelle…")).clicked() {
-                            self.new_db();
+                            self.new_db(&ctx);
                         }
                     });
                 });

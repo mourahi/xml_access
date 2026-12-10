@@ -283,7 +283,7 @@ impl App {
             };
             match f.op.as_str() {
                 "=" => conds.push(format!("{c} = {lit}")),
-                "≠" => conds.push(format!("{c} != {lit}")),
+                "≠" => conds.push(format!("{c} <> {lit}")),
                 ">" => conds.push(format!("{c} > {lit}")),
                 "<" => conds.push(format!("{c} < {lit}")),
                 "≥" => conds.push(format!("{c} >= {lit}")),
@@ -301,7 +301,9 @@ impl App {
                     escape_like(f.val.trim())
                 )),
                 "est vide" => conds.push(format!("({c} IS NULL OR {c} = '')")),
-                "n'est pas vide" => conds.push(format!("({c} IS NOT NULL AND {c} != '')")),
+                "n'est pas vide" => conds.push(format!("({c} IS NOT NULL AND {c} <> '')")),
+                "IS NULL" => conds.push(format!("{c} IS NULL")),
+                "IS NOT NULL" => conds.push(format!("{c} IS NOT NULL")),
                 _ => {}
             }
         }
@@ -373,7 +375,7 @@ impl App {
                 };
                 match f.op.as_str() {
                     "=" => haves.push(format!("{expr} = {lit}")),
-                    "≠" => haves.push(format!("{expr} != {lit}")),
+                    "≠" => haves.push(format!("{expr} <> {lit}")),
                     ">" => haves.push(format!("{expr} > {lit}")),
                     "<" => haves.push(format!("{expr} < {lit}")),
                     "≥" => haves.push(format!("{expr} >= {lit}")),
@@ -1106,9 +1108,9 @@ fn parse_filters(
         Expr::IsNull(column) | Expr::IsNotNull(column) => {
             let (table, column_name) = resolve_column(column, aliases, canvas)?;
             let operator = if matches!(expr, Expr::IsNull(_)) {
-                "est vide"
+                "IS NULL"
             } else {
-                "n'est pas vide"
+                "IS NOT NULL"
             };
             filters.push(Filter {
                 col: format!("{table}.{column_name}"),
@@ -1355,6 +1357,23 @@ pub(crate) fn parse_criteria(txt: &str) -> Option<(String, String)> {
     if t.is_empty() {
         return None;
     }
+    let standard = t
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let standard_operator = match standard.as_str() {
+        "IS NOT NULL AND <> ''" => Some("n'est pas vide"),
+        "IS NULL OR = ''" => Some("est vide"),
+        "IS NOT NULL" => Some("IS NOT NULL"),
+        "IS NULL" => Some("IS NULL"),
+        "<> ''" => Some("≠"),
+        "= ''" => Some("="),
+        _ => None,
+    };
+    if let Some(operator) = standard_operator {
+        return Some((operator.to_string(), String::new()));
+    }
     // Un opérateur seul sans valeur n'est pas un critère exploitable
     if [">", "<", ">=", "<=", "<>", "!=", "=", "≥", "≤", "≠"].contains(&t) {
         return None;
@@ -1390,12 +1409,16 @@ pub(crate) fn parse_criteria(txt: &str) -> Option<(String, String)> {
 
 pub(crate) fn format_criteria(op: &str, val: &str) -> String {
     match op {
-        "est vide" | "n'est pas vide" => op.to_string(),
+        "est vide" => "IS NULL OR = ''".to_string(),
+        "n'est pas vide" => "IS NOT NULL AND <> ''".to_string(),
+        "IS NULL" | "IS NOT NULL" => op.to_string(),
         "contient" => format!("contient {val}"),
         "commence par" => format!("commence par {val}"),
         "se termine par" => format!("se termine par {val}"),
+        "=" if val.is_empty() => "= ''".to_string(),
+        "≠" if val.is_empty() => "<> ''".to_string(),
         "=" => val.to_string(),
-        "≠" => format!("≠ {val}"),
+        "≠" => format!("<> {val}"),
         ">" => format!("> {val}"),
         "<" => format!("< {val}"),
         "≥" => format!("≥ {val}"),

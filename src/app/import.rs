@@ -1,45 +1,31 @@
 //! Import des fichiers XML dans la base : boîte de dialogue, travail en
 //! arrière-plan (thread) et journal d'import.
 use super::{App, ImportJob, ImportMsg, Tab};
-use crate::db::Db;
 use crate::xml::import_xml_in_transaction;
+use eframe::egui;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 impl App {
-    pub(crate) fn new_db(&mut self) {
+    pub(crate) fn new_db(&mut self, ctx: &egui::Context) {
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Nouvelle base de données")
             .set_file_name("ma_base.db")
             .add_filter("Base SQLite", &["db", "sqlite"])
             .save_file()
         {
-            match Db::open(p) {
-                Ok(db) => {
-                    self.log(format!("Nouvelle base : {}", db.path.display()));
-                    self.set_db(db);
-                    self.tab = Tab::Import;
-                }
-                Err(e) => self.status = format!("Erreur : {e}"),
-            }
+            self.request_database_switch(p, Tab::Import, ctx);
         }
     }
 
-    pub(crate) fn open_db(&mut self) {
+    pub(crate) fn open_db(&mut self, ctx: &egui::Context) {
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Ouvrir une base de données")
             .add_filter("Base SQLite", &["db", "sqlite", "sqlite3"])
             .pick_file()
         {
-            match Db::open(p) {
-                Ok(db) => {
-                    self.log(format!("Base ouverte : {}", db.path.display()));
-                    self.set_db(db);
-                    self.tab = Tab::Donnees;
-                }
-                Err(e) => self.status = format!("Erreur : {e}"),
-            }
+            self.request_database_switch(p, Tab::Visuel, ctx);
         }
     }
 

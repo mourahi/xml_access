@@ -2,7 +2,7 @@
 //! liaisons et sous-onglets Données / SQL.
 use super::super::{
     export_csv, format_criteria, show_error, show_result_grid, split_qualified, App, CvJoin,
-    IfSelected, JoinKind, JoinPayload, Tab, TablePayload, VqView, VQ_PREFETCH_ROWS,
+    IfSelected, JoinKind, JoinPayload, TablePayload, VqSidebarTab, VqView, VQ_PREFETCH_ROWS,
     VQ_RESULT_ROW_HEIGHT,
 };
 use eframe::egui;
@@ -72,71 +72,109 @@ impl App {
         }
         self.vq_page_size = result_batch_size(ctx.content_rect().height());
 
-        // ---------------- Liste des tables (droite) ----------------
-        // Liste des tables à gauche, identique à celle de l'onglet Données
+        // ---------------- Liste latérale ----------------
         egui::SidePanel::left("vq_tables")
             .resizable(true)
             .min_width(170.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                ui.heading("  Tables");
-                ui.weak("Cliquer : données · Glisser : canevas");
-                if ui.button("Actualiser").clicked() {
-                    self.refresh_tables();
-                    self.table_dirty = true;
-                }
+                ui.horizontal(|ui| {
+                    let tab_width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                    if ui
+                        .add_sized(
+                            egui::vec2(tab_width, 28.0),
+                            egui::Button::new("Tables")
+                                .if_selected(self.vq_sidebar_tab == VqSidebarTab::Tables),
+                        )
+                        .clicked()
+                    {
+                        self.vq_sidebar_tab = VqSidebarTab::Tables;
+                    }
+                    if ui
+                        .add_sized(
+                            egui::vec2(tab_width, 28.0),
+                            egui::Button::new("Requêtes")
+                                .if_selected(self.vq_sidebar_tab == VqSidebarTab::Requetes),
+                        )
+                        .clicked()
+                    {
+                        self.vq_sidebar_tab = VqSidebarTab::Requetes;
+                    }
+                });
                 ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("vq_sidebar_items")
-                    .show(ui, |ui| {
-                        let tables = self.tables_by_xml_source();
-                        for t in tables {
-                            let selected = self.canvas.iter().any(|c| c.name == t.name);
-                            let resp = self.table_list_row(ui, &t, selected);
-                            if resp.drag_started() {
-                                egui::DragAndDrop::set_payload(ctx, TablePayload(t.name.clone()));
-                            }
-                            if resp.clicked() {
-                                self.sel_table = Some(t.name.clone());
-                                self.table_dirty = true;
-                                self.tab = Tab::Donnees;
-                            }
+                match self.vq_sidebar_tab {
+                    VqSidebarTab::Tables => {
+                        ui.weak("Double-cliquer : ouvrir · Glisser : canevas");
+                        if ui.button("Actualiser").clicked() {
+                            self.refresh_tables();
+                            self.table_dirty = true;
                         }
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.heading("Requêtes");
-                        let mut selected_query = None;
-                        for query in &self.saved_queries {
-                            if ui
-                                .selectable_label(
-                                    self.active_saved_query == Some(query.id),
-                                    &query.name,
-                                )
-                                .clicked()
-                            {
-                                selected_query = Some(query.clone());
-                            }
-                        }
-                        if let Some(query) = selected_query {
-                            self.open_saved_query(&query);
-                        }
-                    });
+                        egui::ScrollArea::vertical()
+                            .id_salt("vq_sidebar_tables")
+                            .show(ui, |ui| {
+                                let tables = self.tables_by_xml_source();
+                                for t in tables {
+                                    let selected = self.active_table_tab.as_deref()
+                                        == Some(t.name.as_str())
+                                        || self.canvas.iter().any(|c| c.name == t.name);
+                                    let resp = self.table_list_row(ui, &t, selected);
+                                    if resp.drag_started() {
+                                        egui::DragAndDrop::set_payload(
+                                            ctx,
+                                            TablePayload(t.name.clone()),
+                                        );
+                                    }
+                                    if resp.double_clicked() {
+                                        self.open_table_tab(&t.name);
+                                    }
+                                }
+                            });
+                    }
+                    VqSidebarTab::Requetes => {
+                        ui.weak("Cliquer pour ouvrir une requête enregistrée");
+                        egui::ScrollArea::vertical()
+                            .id_salt("vq_sidebar_queries")
+                            .show(ui, |ui| {
+                                if self.saved_queries.is_empty() {
+                                    ui.weak("Aucune requête enregistrée.");
+                                }
+                                let mut selected_query = None;
+                                for query in &self.saved_queries {
+                                    if ui
+                                        .selectable_label(
+                                            self.active_saved_query == Some(query.id),
+                                            &query.name,
+                                        )
+                                        .clicked()
+                                    {
+                                        selected_query = Some(query.clone());
+                                    }
+                                }
+                                if let Some(query) = selected_query {
+                                    self.request_open_saved_query(query, ctx);
+                                }
+                            });
+                    }
+                }
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // Barre d'outils
-                let mut export_requested = false;
+            let mut export_requested = false;
             ui.horizontal(|ui| {
                 ui.heading("Requête visuelle")
                     .on_hover_text("Déplacez une table en faisant glisser sa barre de titre.");
-                // Bascule Visuel / Données / SQL (comme les onglets du haut)
+                // Vues de la requête.
                 for (v, name) in [
                     (VqView::Visuel, "Visuel"),
-                    (VqView::Donnees, "Données"),
+                    (VqView::Resultats, "Résultats"),
                     (VqView::Sql, "SQL"),
                 ] {
-                    let b = ui.add(egui::Button::new(name).if_selected(self.vq_view == v));
+                    let b = ui.add(egui::Button::new(name).if_selected(
+                        self.active_table_tab.is_none() && self.vq_view == v,
+                    ));
                     if b.clicked() {
+                        self.active_table_tab = None;
                         if v == VqView::Sql && !self.vq_sql_dirty {
                             self.vq_sql = self.build_visual_sql();
                         }
@@ -155,52 +193,83 @@ impl App {
                     self.refresh_query_cache = self.active_saved_query.is_some();
                     self.run_visual();
                 }
-                if ui
-                    .add_enabled(
-                        !self.vq_running
-                            && !self.vq_sql_dirty
-                            && self.vq_res.as_ref().is_some_and(Result::is_ok)
-                            && self.csv_export_rx.is_none(),
-                        egui::Button::new("CSV"),
+                let export_button = ui.add_enabled(
+                    !self.vq_running
+                        && !self.vq_sql_dirty
+                        && self.vq_res.as_ref().is_some_and(Result::is_ok)
+                        && self.csv_export_rx.is_none(),
+                    egui::Button::new(
+                        egui::RichText::new("X")
+                            .strong()
+                            .size(17.0)
+                            .color(egui::Color32::WHITE),
                     )
-                    .on_hover_text("Exporter toutes les lignes de la requête exécutée")
+                    .fill(egui::Color32::from_rgb(33, 115, 70))
+                    .min_size(egui::vec2(32.0, 28.0)),
+                );
+                if export_button
+                    .on_hover_text("Exporter toutes les lignes en CSV (Excel)")
                     .clicked()
                 {
                     export_requested = true;
                 }
+                let save_button = ui.add_enabled(
+                    !self.vq_running && self.has_unsaved_query_changes(),
+                    egui::Button::new("Sauvegarder"),
+                );
+                if save_button
+                    .on_hover_text("Enregistrer les modifications de la requête")
+                    .clicked()
+                {
+                    self.request_save_visual_query();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Sauvegarder").clicked() {
-                        self.save_query_name = self
-                            .active_saved_query
-                            .and_then(|id| {
-                                self.saved_queries
-                                    .iter()
-                                    .find(|query| query.id == id)
-                            })
-                            .map(|query| query.name.clone())
-                            .unwrap_or_default();
-                        self.save_query_dialog = true;
-                    }
                     if let Some(Ok(result)) = &self.vq_res {
                         ui.strong(format!("Total : {}", result.total_rows))
                             .on_hover_text("Nombre total de lignes retournées par la requête");
                     }
                     if ui.button("Vider").on_hover_text("Vider le canevas").clicked() {
-                        self.canvas.clear();
-                        self.joins.clear();
-                        self.selected_join = None;
-                        self.vq_filters.clear();
-                        self.vq_group.clear();
-                        self.vq_order = None;
-                        self.vq_limit = None;
-                        self.vq_has_more = false;
-                        self.vq_append_page = false;
-                        self.vq_res = None;
-                        self.active_saved_query = None;
-                        self.refresh_query_cache = false;
+                        self.request_clear_visual_query(ctx);
                     }
                 });
             });
+            if !self.open_table_tabs.is_empty() {
+                ui.horizontal(|ui| {
+                    let table_tabs = self.open_table_tabs.clone();
+                    let mut close_table = None;
+                    egui::ScrollArea::horizontal()
+                        .id_salt("vq_open_table_tabs")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for table in table_tabs {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(&table).if_selected(
+                                                    self.active_table_tab.as_deref()
+                                                        == Some(table.as_str()),
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.open_table_tab(&table);
+                                        }
+                                        if ui
+                                            .small_button("×")
+                                            .on_hover_text("Fermer l'onglet")
+                                            .clicked()
+                                        {
+                                            close_table = Some(table.clone());
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    if let Some(table) = close_table {
+                        self.close_table_tab(&table);
+                    }
+                });
+            }
             if export_requested {
                 let export = self.db.as_ref().map(|db| {
                     let saved_query_id = self.active_saved_query.filter(|id| {
@@ -220,7 +289,11 @@ impl App {
             }
             ui.separator();
 
-            if self.vq_view == VqView::Visuel {
+            if let Some(table) = self.active_table_tab.clone() {
+                self.ui_table_tab(ui, &table);
+            }
+
+            if self.active_table_tab.is_none() && self.vq_view == VqView::Visuel {
             // ---------------- Canevas ----------------
             let canvas_top = ui.available_rect_before_wrap().top();
             let window_bottoms = self.canvas.iter().map(|table| {
@@ -976,7 +1049,7 @@ impl App {
             } // fin vue Visuel
 
             // Vue Données : résultat de l'exécution
-            if self.vq_view == VqView::Donnees {
+            if self.active_table_tab.is_none() && self.vq_view == VqView::Resultats {
                 ui.add_space(4.0);
                 ui.separator();
                 if self.vq_running && self.vq_res.is_none() {
@@ -1011,7 +1084,7 @@ impl App {
             }
 
             // Vue SQL : édition du SQL et synchronisation vers le canevas
-            if self.vq_view == VqView::Sql {
+            if self.active_table_tab.is_none() && self.vq_view == VqView::Sql {
                 ui.add_space(4.0);
                 let mut apply = false;
                 let mut reset = false;
@@ -1055,32 +1128,6 @@ impl App {
                 }
             }
 
-            if self.save_query_dialog {
-                let mut save = false;
-                let mut cancel = false;
-                egui::Modal::new(egui::Id::new("save_visual_query")).show(ctx, |ui| {
-                    ui.set_min_width(320.0);
-                    ui.heading("Enregistrer la requête");
-                    ui.label("Nom de la requête :");
-                    let name = ui.add(
-                        egui::TextEdit::singleline(&mut self.save_query_name)
-                            .desired_width(300.0)
-                            .hint_text("Ex. Élèves par établissement"),
-                    );
-                    name.request_focus();
-                    ui.horizontal(|ui| {
-                        save = ui.button("Enregistrer").clicked()
-                            || (name.lost_focus()
-                                && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                        cancel = ui.button("Annuler").clicked();
-                    });
-                });
-                if save {
-                    self.save_visual_query();
-                } else if cancel {
-                    self.save_query_dialog = false;
-                }
-            }
         });
     }
 }

@@ -29,17 +29,30 @@ use std::time::Instant;
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Import,
-    Donnees,
     Visuel,
     Sql,
 }
 
-/// Sous-onglets de la requête visuelle : résultat ou SQL généré
+/// Vues de la requête visuelle : canevas, résultats ou SQL généré.
 #[derive(Clone, Copy, PartialEq)]
 enum VqView {
     Visuel,
-    Donnees,
+    Resultats,
     Sql,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum VqSidebarTab {
+    Tables,
+    Requetes,
+}
+
+#[derive(Clone)]
+enum PendingQueryAction {
+    OpenSavedQuery(SavedQuery),
+    ClearCanvas,
+    OpenDatabase(PathBuf, Tab),
+    CloseApplication,
 }
 
 pub(crate) enum ImportMsg {
@@ -82,9 +95,8 @@ pub(crate) struct ImportJob {
 
 type ImportMsgReceiver = Receiver<ImportMsg>;
 
-const TABS: [(Tab, &str); 4] = [
+const TABS: [(Tab, &str); 3] = [
     (Tab::Import, "Importer"),
-    (Tab::Donnees, "Données"),
     (Tab::Visuel, "Requête visuelle"),
     (Tab::Sql, "SQL"),
 ];
@@ -105,6 +117,8 @@ pub struct App {
     table_res: Option<Result<QResult, String>>,
     table_loaded_for: Option<String>,
     table_dirty: bool,
+    open_table_tabs: Vec<String>,
+    active_table_tab: Option<String>,
 
     // Requête visuelle (canevas style Access)
     canvas: Vec<CvTable>,
@@ -119,6 +133,7 @@ pub struct App {
     vq_append_page: bool,
     vq_sql: String,
     vq_sql_dirty: bool,
+    vq_saved_sql: Option<String>,
     vq_res: Option<Result<VqResult, String>>,
     saved_queries: Vec<SavedQuery>,
     active_saved_query: Option<i64>,
@@ -135,7 +150,10 @@ pub struct App {
     vq_running: bool,
     vq_rx: Option<std::sync::mpsc::Receiver<Result<VqResult, String>>>,
     vq_view: VqView,
+    vq_sidebar_tab: VqSidebarTab,
     csv_export_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    pending_query_action: Option<PendingQueryAction>,
+    allow_close_without_saving: bool,
 
     // SQL
     sql_text: String,
@@ -160,6 +178,8 @@ impl App {
             table_res: None,
             table_loaded_for: None,
             table_dirty: false,
+            open_table_tabs: Vec::new(),
+            active_table_tab: None,
             canvas: Vec::new(),
             joins: Vec::new(),
             show_internal_columns: false,
@@ -172,6 +192,7 @@ impl App {
             vq_append_page: false,
             vq_sql: String::new(),
             vq_sql_dirty: false,
+            vq_saved_sql: None,
             vq_res: None,
             saved_queries: Vec::new(),
             active_saved_query: None,
@@ -185,7 +206,10 @@ impl App {
             vq_running: false,
             vq_rx: None,
             vq_view: VqView::Visuel,
+            vq_sidebar_tab: VqSidebarTab::Tables,
             csv_export_rx: None,
+            pending_query_action: None,
+            allow_close_without_saving: false,
             sql_text: String::new(),
             sql_res: None,
             sql_running_at: None,
@@ -211,17 +235,28 @@ impl App {
         self.table_res = None;
         self.table_loaded_for = None;
         self.table_dirty = true;
+        self.open_table_tabs.clear();
+        self.active_table_tab = None;
         self.canvas.clear();
         self.joins.clear();
+        self.selected_join = None;
         self.vq_filters.clear();
+        self.vq_crit.clear();
+        self.vq_group.clear();
         self.vq_order = None;
+        self.vq_asc = true;
         self.vq_limit = None;
+        self.vq_view = VqView::Visuel;
         self.vq_page_size = VQ_DEFAULT_PAGE_SIZE;
         self.vq_has_more = false;
         self.vq_append_page = false;
+        self.vq_sql.clear();
+        self.vq_sql_dirty = false;
+        self.vq_saved_sql = None;
         self.vq_res = None;
         self.active_saved_query = None;
         self.refresh_query_cache = false;
+        self.save_query_dialog = false;
         save_last_db(&db.path);
         self.db = Some(db);
         self.refresh_saved_queries();
@@ -241,34 +276,73 @@ impl App {
         }
     }
 
-    fn save_visual_query(&mut self) {
+    pub(crate) fn has_unsaved_query_changes(&self) -> bool {
+        let current_sql = if self.vq_sql_dirty {
+            self.vq_sql.trim().to_string()
+        } else {
+            self.build_visual_sql()
+        };
+        match self.vq_saved_sql.as_deref() {
+            Some(saved_sql) => current_sql != saved_sql,
+            None => !current_sql.trim().is_empty(),
+        }
+    }
+
+    pub(crate) fn request_save_visual_query(&mut self) {
+        if !self.has_unsaved_query_changes() {
+            return;
+        }
+        if let Some(name) = self
+            .active_saved_query
+            .and_then(|id| self.saved_queries.iter().find(|query| query.id == id))
+            .map(|query| query.name.clone())
+        {
+            self.save_query_name = name;
+            self.save_visual_query();
+        } else {
+            self.save_query_name.clear();
+            self.save_query_dialog = true;
+        }
+    }
+
+    fn save_visual_query(&mut self) -> bool {
         if self.vq_sql_dirty {
             let sql = self.vq_sql.clone();
             if let Err(error) = self.apply_visual_sql(&sql) {
                 self.status = format!("SQL non enregistré : {error}");
-                return;
+                return false;
             }
         }
         let sql = self.build_visual_sql();
         if sql.trim().is_empty() {
             self.status = "Ajoutez une requête au canevas avant de l'enregistrer.".into();
-            return;
+            return false;
         }
-        let Some(db) = &self.db else { return };
+        let Some(db) = &self.db else {
+            self.status = "Aucune base de données ouverte.".into();
+            return false;
+        };
         match db.save_query(&self.save_query_name, &sql) {
             Ok(id) => {
                 self.active_saved_query = Some(id);
                 self.vq_sql = sql;
                 self.vq_sql_dirty = false;
+                self.vq_saved_sql = Some(self.vq_sql.clone());
                 self.vq_page_size = VQ_DEFAULT_PAGE_SIZE;
                 self.vq_append_page = false;
                 self.refresh_query_cache = true;
                 self.refresh_saved_queries();
                 self.save_query_dialog = false;
                 self.status = format!("Requête « {} » enregistrée.", self.save_query_name.trim());
-                self.run_visual();
+                if self.pending_query_action.is_none() {
+                    self.run_visual();
+                }
+                true
             }
-            Err(error) => self.status = format!("Enregistrement impossible : {error}"),
+            Err(error) => {
+                self.status = format!("Enregistrement impossible : {error}");
+                false
+            }
         }
     }
 
@@ -278,10 +352,79 @@ impl App {
             return;
         }
         self.active_saved_query = Some(query.id);
+        self.vq_saved_sql = Some(self.build_visual_sql());
         self.refresh_query_cache = false;
         self.vq_page_size = VQ_DEFAULT_PAGE_SIZE;
         self.vq_append_page = false;
         self.run_visual();
+    }
+
+    pub(crate) fn request_open_saved_query(&mut self, query: SavedQuery, ctx: &egui::Context) {
+        self.request_query_action(PendingQueryAction::OpenSavedQuery(query), ctx);
+    }
+
+    pub(crate) fn request_clear_visual_query(&mut self, ctx: &egui::Context) {
+        self.request_query_action(PendingQueryAction::ClearCanvas, ctx);
+    }
+
+    fn request_database_switch(&mut self, path: PathBuf, tab: Tab, ctx: &egui::Context) {
+        self.request_query_action(PendingQueryAction::OpenDatabase(path, tab), ctx);
+    }
+
+    fn request_query_action(&mut self, action: PendingQueryAction, ctx: &egui::Context) {
+        if self.has_unsaved_query_changes() {
+            self.pending_query_action = Some(action);
+        } else {
+            self.apply_query_action(action, ctx);
+        }
+    }
+
+    fn apply_query_action(&mut self, action: PendingQueryAction, ctx: &egui::Context) {
+        match action {
+            PendingQueryAction::OpenSavedQuery(query) => self.open_saved_query(&query),
+            PendingQueryAction::ClearCanvas => self.clear_visual_query(),
+            PendingQueryAction::OpenDatabase(path, tab) => match Db::open(path) {
+                Ok(db) => {
+                    let description = if tab == Tab::Import {
+                        "Nouvelle base"
+                    } else {
+                        "Base ouverte"
+                    };
+                    self.log(format!("{description} : {}", db.path.display()));
+                    self.set_db(db);
+                    self.tab = tab;
+                }
+                Err(error) => self.status = format!("Erreur : {error}"),
+            },
+            PendingQueryAction::CloseApplication => {
+                self.allow_close_without_saving = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn clear_visual_query(&mut self) {
+        self.canvas.clear();
+        self.joins.clear();
+        self.selected_join = None;
+        self.vq_filters.clear();
+        self.vq_crit.clear();
+        self.vq_group.clear();
+        self.vq_order = None;
+        self.vq_asc = true;
+        self.vq_limit = None;
+        self.vq_sql.clear();
+        self.vq_sql_dirty = false;
+        self.vq_saved_sql = None;
+        self.vq_page_size = VQ_DEFAULT_PAGE_SIZE;
+        self.vq_has_more = false;
+        self.vq_append_page = false;
+        self.vq_res = None;
+        self.active_saved_query = None;
+        self.refresh_query_cache = false;
+        self.vq_view = VqView::Visuel;
+        self.save_query_dialog = false;
+        self.status = "Requête vidée.".into();
     }
 
     pub(crate) fn invalidate_saved_query_caches(&mut self) {
@@ -360,6 +503,15 @@ impl App {
                             }
                         })
                         .collect();
+                    self.open_table_tabs
+                        .retain(|name| self.tables.iter().any(|table| table.name == *name));
+                    if self
+                        .active_table_tab
+                        .as_ref()
+                        .is_some_and(|name| !self.open_table_tabs.contains(name))
+                    {
+                        self.active_table_tab = None;
+                    }
                     if !self.tables.is_empty()
                         && !self
                             .tables
@@ -395,6 +547,15 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.allow_close_without_saving
+            && self.has_unsaved_query_changes()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_query_action
+                .get_or_insert(PendingQueryAction::CloseApplication);
+        }
+
         self.poll_import();
         self.poll_vq(ctx);
         self.poll_csv_export(ctx);
@@ -424,7 +585,6 @@ impl eframe::App for App {
                 Tab::Import => {
                     egui::CentralPanel::default().show(ctx, |ui| self.ui_import(ui));
                 }
-                Tab::Donnees => self.ui_data(ctx),
                 Tab::Visuel => self.ui_visual(ctx),
                 Tab::Sql => {
                     egui::CentralPanel::default().show(ctx, |ui| self.ui_sql(ctx, ui));
@@ -448,10 +608,85 @@ impl eframe::App for App {
                     ui.label("L'application est verrouillée jusqu'à la fin de l'import.");
                 });
         }
+
+        self.show_query_dialogs(ctx);
     }
 }
 
 impl App {
+    fn show_query_dialogs(&mut self, ctx: &egui::Context) {
+        if self.save_query_dialog {
+            let mut save = false;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::new("save_visual_query")).show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                ui.heading("Enregistrer la requête");
+                ui.label("Nom de la requête :");
+                let name = ui.add(
+                    egui::TextEdit::singleline(&mut self.save_query_name)
+                        .desired_width(300.0)
+                        .hint_text("Ex. Élèves par établissement"),
+                );
+                name.request_focus();
+                ui.horizontal(|ui| {
+                    save = ui.button("Enregistrer").clicked()
+                        || (name.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                    cancel = ui.button("Annuler").clicked();
+                });
+            });
+            if save && self.save_visual_query() {
+                if let Some(action) = self.pending_query_action.take() {
+                    self.apply_query_action(action, ctx);
+                }
+            } else if cancel {
+                self.save_query_dialog = false;
+            }
+        }
+
+        if self.pending_query_action.is_none() || self.save_query_dialog {
+            return;
+        }
+
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("unsaved_visual_query")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.heading("Modifications non enregistrées");
+            ui.label("Voulez-vous enregistrer les modifications de cette requête ?");
+            ui.horizontal(|ui| {
+                save = ui.button("Enregistrer").clicked();
+                discard = ui.button("Ignorer").clicked();
+                cancel = ui.button("Annuler").clicked();
+            });
+        });
+
+        if save {
+            let query_name = self
+                .active_saved_query
+                .and_then(|id| self.saved_queries.iter().find(|query| query.id == id))
+                .map(|query| query.name.clone());
+            if let Some(name) = query_name {
+                self.save_query_name = name;
+                if self.save_visual_query() {
+                    if let Some(action) = self.pending_query_action.take() {
+                        self.apply_query_action(action, ctx);
+                    }
+                }
+            } else {
+                self.save_query_name.clear();
+                self.save_query_dialog = true;
+            }
+        } else if discard {
+            if let Some(action) = self.pending_query_action.take() {
+                self.apply_query_action(action, ctx);
+            }
+        } else if cancel {
+            self.pending_query_action = None;
+        }
+    }
+
     fn top_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -663,17 +898,39 @@ mod tests {
     }
 
     #[test]
-    fn test_kittest_click_table_ouvre_les_donnees_sans_l_ajouter_au_canevas() {
+    fn test_kittest_double_clic_table_ouvre_un_onglet_sans_canevas() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_step_dt(0.01)
+            .build_eframe(|cc| App::new(cc));
+        let db = base_db();
+        let app = harness.state_mut();
+        app.db = Some(db);
+        app.refresh_tables();
+        app.tab = Tab::Visuel;
+        harness.run_steps(12);
+
+        let table = harness.get_by_label_contains("client");
+        table.click();
+        table.click();
+        harness.run_steps(2);
+
+        let app = harness.state();
+        assert_eq!(app.active_table_tab.as_deref(), Some("client"));
+        assert!(app.open_table_tabs.iter().any(|name| name == "client"));
+        assert!(app.canvas.is_empty());
+    }
+
+    #[test]
+    fn test_kittest_onglets_horizontaux_de_la_liste_laterale() {
         let mut harness = kittest_harness!();
         harness.run_steps(12);
 
-        harness.get_by_label_contains("client").click();
-        harness.run_steps(12);
+        assert!(harness.state().vq_sidebar_tab == VqSidebarTab::Tables);
+        harness.get_by_label_contains("Requêtes").click();
+        harness.run_steps(2);
 
-        let app = harness.state();
-        assert!(app.tab == Tab::Donnees);
-        assert_eq!(app.sel_table.as_deref(), Some("client"));
-        assert!(app.canvas.is_empty());
+        assert!(harness.state().vq_sidebar_tab == VqSidebarTab::Requetes);
     }
 
     #[test]
@@ -764,6 +1021,88 @@ mod tests {
             "{sql}"
         );
         assert!(!sql.contains("LIMIT"), "{sql}");
+    }
+
+    #[test]
+    fn unsaved_query_changes_are_compared_with_the_saved_sql() {
+        let mut app = base_app();
+        let saved_sql = app.build_visual_sql();
+        app.vq_saved_sql = Some(saved_sql);
+
+        assert!(!app.has_unsaved_query_changes());
+        app.vq_limit = Some(5);
+        assert!(app.has_unsaved_query_changes());
+        app.vq_limit = None;
+        assert!(!app.has_unsaved_query_changes());
+
+        app.vq_sql_dirty = true;
+        app.vq_sql.push_str(" -- modification");
+        assert!(app.has_unsaved_query_changes());
+    }
+
+    #[test]
+    fn clearing_a_modified_query_waits_for_a_decision() {
+        let mut app = base_app();
+        app.vq_saved_sql = Some(app.build_visual_sql());
+        app.vq_limit = Some(5);
+
+        app.request_clear_visual_query(&egui::Context::default());
+
+        assert!(app.pending_query_action.is_some());
+        assert!(!app.canvas.is_empty());
+    }
+
+    #[test]
+    fn opening_another_saved_query_waits_for_a_decision() {
+        let mut app = base_app();
+        app.vq_saved_sql = Some(app.build_visual_sql());
+        app.vq_limit = Some(5);
+        let target = SavedQuery {
+            id: 42,
+            name: "Autre requête".into(),
+            sql: app.build_visual_sql(),
+        };
+
+        app.request_open_saved_query(target, &egui::Context::default());
+
+        assert!(app.pending_query_action.is_some());
+        assert_eq!(app.vq_limit, Some(5));
+    }
+
+    #[test]
+    fn saving_a_new_query_requests_its_name() {
+        let mut app = base_app();
+
+        app.request_save_visual_query();
+
+        assert!(app.save_query_dialog);
+        assert!(app.save_query_name.is_empty());
+    }
+
+    #[test]
+    fn saving_a_modified_saved_query_replaces_its_sql() {
+        let mut app = base_app();
+        let original_sql = app.build_visual_sql();
+        let id = app
+            .db
+            .as_ref()
+            .unwrap()
+            .save_query("Ma requête", &original_sql)
+            .unwrap();
+        app.saved_queries = app.db.as_ref().unwrap().saved_queries().unwrap();
+        app.active_saved_query = Some(id);
+        app.vq_saved_sql = Some(original_sql);
+        app.vq_limit = Some(5);
+        app.save_query_name = "Ma requête".into();
+        app.pending_query_action = Some(PendingQueryAction::ClearCanvas);
+        let updated_sql = app.build_visual_sql();
+
+        assert!(app.save_visual_query());
+
+        let queries = app.db.as_ref().unwrap().saved_queries().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].sql, updated_sql);
+        assert_eq!(app.vq_saved_sql.as_deref(), Some(updated_sql.as_str()));
     }
 
     #[test]
@@ -1086,6 +1425,29 @@ mod tests {
         app.vq_crit.insert("client.nom".into(), String::new());
         app.sync_criteria();
         assert!(!app.vq_filters.iter().any(|f| f.col == "client.nom"));
+    }
+
+    #[test]
+    fn test_criteres_sql_standard_is_not_null_et_chaine_vide() {
+        let mut app = base_app();
+        app.vq_crit
+            .insert("client.nom".into(), "IS NOT NULL AND <> ''".into());
+        app.sync_criteria();
+
+        assert!(app
+            .vq_filters
+            .iter()
+            .any(|filter| filter.col == "client.nom" && filter.op == "n'est pas vide"));
+        let sql = app.build_visual_sql();
+        assert!(sql.contains("IS NOT NULL"));
+        assert!(sql.contains("<> ''"));
+
+        app.vq_crit
+            .insert("client.nom".into(), "IS NOT NULL".into());
+        app.sync_criteria();
+        let sql = app.build_visual_sql();
+        assert!(sql.contains("\"client\".\"nom\" IS NOT NULL"));
+        assert!(!sql.contains("<> ''"));
     }
 
     #[test]

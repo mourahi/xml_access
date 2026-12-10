@@ -35,6 +35,7 @@ impl App {
             return;
         }
 
+        self.active_table_tab = None;
         self.vq_sql = self.build_visual_sql();
         let Some(db) = &self.db else { return };
         let sql = self.vq_sql.clone();
@@ -144,7 +145,7 @@ impl App {
                 Ok(result) => {
                     self.vq_has_more = result.has_more;
                     self.vq_res = Some(Ok(result));
-                    self.vq_view = VqView::Donnees;
+                    self.vq_view = VqView::Resultats;
                 }
                 Err(error) if append_page => {
                     self.vq_has_more = false;
@@ -153,7 +154,7 @@ impl App {
                 Err(error) => {
                     self.vq_has_more = false;
                     self.vq_res = Some(Err(error));
-                    self.vq_view = VqView::Donnees;
+                    self.vq_view = VqView::Resultats;
                 }
             }
         }
