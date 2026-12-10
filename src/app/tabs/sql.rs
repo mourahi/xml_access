@@ -1,18 +1,27 @@
 //! Onglet « SQL » : éditeur et exécution de requêtes libres.
-use eframe::egui;
+use super::super::{show_error, show_result_scroll, App};
 use crate::db::{ms, quote_ident};
+use eframe::egui;
 use std::time::Instant;
-use super::super::{App, show_result_scroll, show_error};
 
 impl App {
     pub(crate) fn run_sql(&mut self) {
         if let Some(db) = &self.db {
             self.sql_running_at = Some(Instant::now());
-            let r = db.run_sql(&self.sql_text.clone(), 100_000);
+            let sql = self.sql_text.clone();
+            let may_modify_data = db
+                .conn
+                .prepare(&sql)
+                .map(|statement| !statement.readonly())
+                .unwrap_or(true);
+            let r = db.run_sql(&sql, 100_000);
             let ok = r.is_ok();
             self.sql_ms = self.sql_running_at.take().map(ms).unwrap_or(0.0);
             self.sql_res = Some(r);
             if ok {
+                if may_modify_data {
+                    self.invalidate_saved_query_caches();
+                }
                 self.refresh_tables();
                 self.table_dirty = true;
             }
@@ -40,8 +49,10 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("Exécuter  (Ctrl+Entrée)").size(15.0))
-                                .fill(egui::Color32::from_rgb(30, 110, 70)),
+                            egui::Button::new(
+                                egui::RichText::new("Exécuter  (Ctrl+Entrée)").size(15.0),
+                            )
+                            .fill(egui::Color32::from_rgb(30, 110, 70)),
                         )
                         .clicked()
                     {
@@ -52,15 +63,38 @@ impl App {
                         .selected_text("Exemples…")
                         .show_ui(ui, |ui| {
                             for t in self.tables.clone() {
-                                let q = format!("SELECT * FROM {} LIMIT 100", quote_ident(&t.name));
-                                if ui.selectable_label(true, format!("Tout afficher : {}", t.name)).clicked() {
-                                    self.sql_text = q;
-                                }
-                                let q2 = format!(
-                                    "SELECT COUNT(*) FROM {}",
+                                let columns = self
+                                    .db
+                                    .as_ref()
+                                    .map(|db| db.visible_columns(&t.name))
+                                    .unwrap_or_default();
+                                let selection = if columns.is_empty() {
+                                    "1 AS \"Ligne\"".to_string()
+                                } else {
+                                    columns
+                                        .iter()
+                                        .map(|column| quote_ident(column))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                let q = format!(
+                                    "SELECT {selection} FROM {} LIMIT 100",
                                     quote_ident(&t.name)
                                 );
-                                if ui.selectable_label(true, format!("Nombre de lignes : {}", t.name)).clicked() {
+                                if ui
+                                    .selectable_label(true, format!("Tout afficher : {}", t.name))
+                                    .clicked()
+                                {
+                                    self.sql_text = q;
+                                }
+                                let q2 = format!("SELECT COUNT(*) FROM {}", quote_ident(&t.name));
+                                if ui
+                                    .selectable_label(
+                                        true,
+                                        format!("Nombre de lignes : {}", t.name),
+                                    )
+                                    .clicked()
+                                {
                                     self.sql_text = q2;
                                 }
                             }
@@ -74,7 +108,9 @@ impl App {
                     [ui.available_width(), editor_h],
                     egui::TextEdit::multiline(&mut self.sql_text)
                         .code_editor()
-                        .hint_text("-- Écrivez votre requête SQL ici, puis Ctrl+Entrée\nSELECT * FROM ..."),
+                        .hint_text(
+                            "-- Écrivez votre requête SQL ici, puis Ctrl+Entrée\nSELECT * FROM ...",
+                        ),
                 );
             });
 

@@ -10,9 +10,11 @@ egui = "0.33"
 egui_extras = { version = "0.33", features = ["default"] }
 rusqlite = { version = "0.32", features = ["bundled", "column_decltype"] }
 quick-xml = { version = "0.38", features = ["encoding"] }
+sqlparser = "0.53"
 rfd = "0.15"
 chrono = "0.4"
 dirs = "6"
+futures-lite = "2"
 
 [profile.release]
 opt-level = 3

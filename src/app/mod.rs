@@ -7,12 +7,21 @@ mod query;
 pub(crate) mod tabs;
 mod widgets;
 
-pub(crate) use query::{CvJoin, CvTable, JoinKind, JoinPayload, TablePayload, format_criteria, split_qualified};
-pub(crate) use widgets::{export_csv, fmt_i, load_arabic_font, show_error, show_result, show_result_scroll, IfSelected};
+pub(crate) use query::{
+    format_criteria, split_qualified, CvJoin, CvTable, JoinKind, JoinPayload, TablePayload,
+};
+pub(crate) const VQ_DEFAULT_PAGE_SIZE: usize = 30;
+pub(crate) const VQ_PREFETCH_ROWS: usize = 3;
+pub(crate) const VQ_RESULT_ROW_HEIGHT: f32 = 28.0;
+pub(crate) use widgets::{
+    export_csv, load_arabic_font, show_error, show_result, show_result_grid, show_result_scroll,
+    IfSelected,
+};
 
-use crate::db::{last_db_path, Db, QResult, save_last_db};
-use eframe::egui;
+use crate::db::{last_db_path, save_last_db, Db, QResult, SavedQuery};
 use chrono::Local;
+use eframe::egui;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -33,7 +42,15 @@ enum VqView {
     Sql,
 }
 
-pub(crate) type ImportMsg = Result<(String, Vec<String>, usize), String>;
+pub(crate) enum ImportMsg {
+    Imported {
+        name: String,
+        tables: Vec<String>,
+        rows: usize,
+    },
+    Skipped(String),
+    Failed(String),
+}
 
 #[derive(Clone)]
 pub(crate) struct Filter {
@@ -43,16 +60,24 @@ pub(crate) struct Filter {
 }
 
 #[derive(Clone)]
+pub(crate) struct VqResult {
+    pub(crate) data: QResult,
+    pub(crate) has_more: bool,
+    pub(crate) total_rows: i64,
+}
+
+#[derive(Clone)]
 pub(crate) struct TableInfo {
     pub name: String,
     pub rows: i64,
-    pub cols: usize,
+    pub source_id: Option<i64>,
 }
 
 pub(crate) struct ImportJob {
     rx: ImportMsgReceiver,
     total: usize,
     done: usize,
+    changed: bool,
 }
 
 type ImportMsgReceiver = Receiver<ImportMsg>;
@@ -84,12 +109,22 @@ pub struct App {
     // Requête visuelle (canevas style Access)
     canvas: Vec<CvTable>,
     joins: Vec<CvJoin>,
+    show_internal_columns: bool,
     vq_filters: Vec<Filter>,
     vq_order: Option<String>,
     vq_asc: bool,
-    vq_limit: usize,
+    vq_limit: Option<usize>,
+    vq_page_size: usize,
+    vq_has_more: bool,
+    vq_append_page: bool,
     vq_sql: String,
-    vq_res: Option<Result<(QResult, String), String>>,
+    vq_sql_dirty: bool,
+    vq_res: Option<Result<VqResult, String>>,
+    saved_queries: Vec<SavedQuery>,
+    active_saved_query: Option<i64>,
+    save_query_dialog: bool,
+    save_query_name: String,
+    refresh_query_cache: bool,
     selected_join: Option<usize>,
     /// Menu contextuel (clic droit) sur une liaison : (index, position)
     join_menu: Option<(usize, egui::Pos2)>,
@@ -98,8 +133,9 @@ pub struct App {
     vq_group: std::collections::BTreeMap<String, String>,
     /// Exécution de la requête visuelle en arrière-plan
     vq_running: bool,
-    vq_rx: Option<std::sync::mpsc::Receiver<Result<(QResult, String), String>>>,
+    vq_rx: Option<std::sync::mpsc::Receiver<Result<VqResult, String>>>,
     vq_view: VqView,
+    csv_export_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
 
     // SQL
     sql_text: String,
@@ -126,12 +162,22 @@ impl App {
             table_dirty: false,
             canvas: Vec::new(),
             joins: Vec::new(),
+            show_internal_columns: false,
             vq_filters: vec![],
             vq_order: None,
             vq_asc: true,
-            vq_limit: 1000,
+            vq_limit: None,
+            vq_page_size: VQ_DEFAULT_PAGE_SIZE,
+            vq_has_more: false,
+            vq_append_page: false,
             vq_sql: String::new(),
+            vq_sql_dirty: false,
             vq_res: None,
+            saved_queries: Vec::new(),
+            active_saved_query: None,
+            save_query_dialog: false,
+            save_query_name: String::new(),
+            refresh_query_cache: false,
             selected_join: None,
             join_menu: None,
             vq_crit: Default::default(),
@@ -139,6 +185,7 @@ impl App {
             vq_running: false,
             vq_rx: None,
             vq_view: VqView::Visuel,
+            csv_export_rx: None,
             sql_text: String::new(),
             sql_res: None,
             sql_running_at: None,
@@ -168,45 +215,156 @@ impl App {
         self.joins.clear();
         self.vq_filters.clear();
         self.vq_order = None;
+        self.vq_limit = None;
+        self.vq_page_size = VQ_DEFAULT_PAGE_SIZE;
+        self.vq_has_more = false;
+        self.vq_append_page = false;
         self.vq_res = None;
-        self.refresh_tables();
+        self.active_saved_query = None;
+        self.refresh_query_cache = false;
         save_last_db(&db.path);
         self.db = Some(db);
+        self.refresh_saved_queries();
+        self.refresh_tables();
+    }
+
+    fn refresh_saved_queries(&mut self) {
+        if let Some(db) = &self.db {
+            match db.saved_queries() {
+                Ok(queries) => self.saved_queries = queries,
+                Err(error) => {
+                    self.status = format!("Erreur de lecture des requêtes enregistrées : {error}")
+                }
+            }
+        } else {
+            self.saved_queries.clear();
+        }
+    }
+
+    fn save_visual_query(&mut self) {
+        if self.vq_sql_dirty {
+            let sql = self.vq_sql.clone();
+            if let Err(error) = self.apply_visual_sql(&sql) {
+                self.status = format!("SQL non enregistré : {error}");
+                return;
+            }
+        }
+        let sql = self.build_visual_sql();
+        if sql.trim().is_empty() {
+            self.status = "Ajoutez une requête au canevas avant de l'enregistrer.".into();
+            return;
+        }
+        let Some(db) = &self.db else { return };
+        match db.save_query(&self.save_query_name, &sql) {
+            Ok(id) => {
+                self.active_saved_query = Some(id);
+                self.vq_sql = sql;
+                self.vq_sql_dirty = false;
+                self.vq_page_size = VQ_DEFAULT_PAGE_SIZE;
+                self.vq_append_page = false;
+                self.refresh_query_cache = true;
+                self.refresh_saved_queries();
+                self.save_query_dialog = false;
+                self.status = format!("Requête « {} » enregistrée.", self.save_query_name.trim());
+                self.run_visual();
+            }
+            Err(error) => self.status = format!("Enregistrement impossible : {error}"),
+        }
+    }
+
+    fn open_saved_query(&mut self, query: &SavedQuery) {
+        if let Err(error) = self.apply_visual_sql(&query.sql) {
+            self.status = format!("Requête enregistrée non représentable : {error}");
+            return;
+        }
+        self.active_saved_query = Some(query.id);
+        self.refresh_query_cache = false;
+        self.vq_page_size = VQ_DEFAULT_PAGE_SIZE;
+        self.vq_append_page = false;
+        self.run_visual();
+    }
+
+    pub(crate) fn invalidate_saved_query_caches(&mut self) {
+        if let Some(db) = &self.db {
+            if let Err(error) = db.invalidate_query_caches() {
+                self.status = format!("Invalidation du cache des requêtes : {error}");
+            }
+        }
     }
 
     fn table_list_row(&self, ui: &mut egui::Ui, t: &TableInfo, selected: bool) -> egui::Response {
-        let label = format!("{}  ({})  ·{}col", t.name, fmt_i(t.rows), t.cols);
-        let mut resp = ui.add(
-            egui::Button::selectable(selected, label)
-                .sense(egui::Sense::click_and_drag())
-                .truncate()
-                .min_size(egui::vec2(ui.available_width(), 26.0)),
-        );
+        let label = format!("{} ({})", t.name, t.rows);
+        let mut resp = ui
+            .horizontal(|ui| {
+                if let Some(source_id) = t.source_id {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        rect.center(),
+                        4.0,
+                        tabs::visual::xml_source_color(source_id),
+                    );
+                }
+                ui.add(
+                    egui::Button::selectable(selected, label)
+                        .sense(egui::Sense::click_and_drag())
+                        .truncate()
+                        .min_size(egui::vec2(ui.available_width(), 26.0)),
+                )
+            })
+            .inner;
         // Au survol : la liste des colonnes de la table
         if resp.hovered() {
             if let Some(db) = &self.db {
-                let cols = db.columns(&t.name);
-                let tip = if cols.is_empty() {
+                let cols = db.visible_columns(&t.name);
+                let columns = if cols.is_empty() {
                     "(aucune colonne)".to_string()
                 } else {
-                    format!("{} :\n{}", t.name, cols.join("\n"))
+                    cols.join("\n")
                 };
-                resp = resp.on_hover_text(tip);
+                resp = resp.on_hover_text(columns);
             }
         }
         resp.on_hover_cursor(egui::CursorIcon::Grab)
+    }
+
+    pub(crate) fn tables_by_xml_source(&self) -> Vec<TableInfo> {
+        let mut tables = self.tables.clone();
+        tables.sort_by(|a, b| {
+            a.source_id
+                .cmp(&b.source_id)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        tables
     }
 
     fn refresh_tables(&mut self) {
         if let Some(db) = &self.db {
             match db.tables() {
                 Ok(list) => {
+                    let sources = match db.table_xml_sources() {
+                        Ok(sources) => sources,
+                        Err(e) => {
+                            self.status = format!("Erreur de lecture des sources XML : {e}");
+                            return;
+                        }
+                    };
                     self.tables = list
                         .into_iter()
-                        .map(|(name, rows, cols)| TableInfo { name, rows, cols })
+                        .map(|(name, rows, _cols)| {
+                            let source_id = sources.get(&name).map(|(source_id, _)| *source_id);
+                            TableInfo {
+                                name,
+                                rows,
+                                source_id,
+                            }
+                        })
                         .collect();
                     if !self.tables.is_empty()
-                        && !self.tables.iter().any(|t| Some(&t.name) == self.sel_table.as_ref())
+                        && !self
+                            .tables
+                            .iter()
+                            .any(|t| Some(&t.name) == self.sel_table.as_ref())
                     {
                         self.sel_table = Some(self.tables[0].name.clone());
                         self.table_dirty = true;
@@ -231,7 +389,6 @@ impl App {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // eframe
 // ---------------------------------------------------------------------------
@@ -240,6 +397,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_import();
         self.poll_vq(ctx);
+        self.poll_csv_export(ctx);
 
         // Titre de la fenêtre
         if let Some(db) = &self.db {
@@ -249,27 +407,46 @@ impl eframe::App for App {
             )));
         }
 
-        self.top_panel(ctx);
-        self.bottom_panel(ctx);
+        if self.job.is_none() {
+            self.top_panel(ctx);
+            self.bottom_panel(ctx);
 
-        // Barre de titre sombre des boîtes de tables du canevas (onglet Visuel)
-        ctx.style_mut(|s| {
-            s.visuals.window_fill = if self.tab == Tab::Visuel {
-                egui::Color32::from_rgb(45, 58, 82)
-            } else {
-                egui::Color32::from_rgb(27, 32, 38)
-            };
-        });
+            // Barre de titre sombre des boîtes de tables du canevas (onglet Visuel)
+            ctx.style_mut(|s| {
+                s.visuals.window_fill = if self.tab == Tab::Visuel {
+                    egui::Color32::from_rgb(45, 58, 82)
+                } else {
+                    egui::Color32::from_rgb(27, 32, 38)
+                };
+            });
 
-        match self.tab {
-            Tab::Import => {
-                egui::CentralPanel::default().show(ctx, |ui| self.ui_import(ui));
+            match self.tab {
+                Tab::Import => {
+                    egui::CentralPanel::default().show(ctx, |ui| self.ui_import(ui));
+                }
+                Tab::Donnees => self.ui_data(ctx),
+                Tab::Visuel => self.ui_visual(ctx),
+                Tab::Sql => {
+                    egui::CentralPanel::default().show(ctx, |ui| self.ui_sql(ctx, ui));
+                }
             }
-            Tab::Donnees => self.ui_data(ctx),
-            Tab::Visuel => self.ui_visual(ctx),
-            Tab::Sql => {
-                egui::CentralPanel::default().show(ctx, |ui| self.ui_sql(ctx, ui));
-            }
+        }
+
+        if let Some(job) = &self.job {
+            let progress = job.done as f32 / job.total.max(1) as f32;
+            egui::Modal::new(egui::Id::new("xml_import_lock"))
+                .backdrop_color(egui::Color32::from_black_alpha(150))
+                .show(ctx, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.heading("Import XML en cours");
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .text(format!("{} / {} fichier(s)", job.done, job.total)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("L'application est verrouillée jusqu'à la fin de l'import.");
+                });
         }
     }
 }
@@ -322,7 +499,6 @@ impl App {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +544,9 @@ mod tests {
 
     /// App (sans interface) pour tester le générateur SQL visuel
     fn base_app() -> App {
-        let mut app = App::new(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(
+            egui::Context::default(),
+        ));
         app.db = Some(base_db());
         app.refresh_tables();
         app.add_table_to_canvas("client");
@@ -414,6 +592,7 @@ mod tests {
     #[test]
     fn test_kittest_liaison_deux_tables() {
         let mut harness = kittest_harness!();
+        harness.state_mut().show_internal_columns = true;
         harness.run_steps(12);
         let target1 = egui::pos2(380.0, 240.0);
         let target2 = egui::pos2(640.0, 240.0);
@@ -438,11 +617,15 @@ mod tests {
         let mut ids: Vec<_> = harness.get_all_by_label_contains("_id").collect();
         parents.sort_by(|a, b| {
             let (ra, rb) = (a.rect(), b.rect());
-            ra.top().total_cmp(&rb.top()).then(ra.left().total_cmp(&rb.left()))
+            ra.top()
+                .total_cmp(&rb.top())
+                .then(ra.left().total_cmp(&rb.left()))
         });
         ids.sort_by(|a, b| {
             let (ra, rb) = (a.rect(), b.rect());
-            ra.top().total_cmp(&rb.top()).then(ra.left().total_cmp(&rb.left()))
+            ra.top()
+                .total_cmp(&rb.top())
+                .then(ra.left().total_cmp(&rb.left()))
         });
         // commande est la fenêtre la plus à droite
         let src = parents.last().unwrap().rect().center();
@@ -459,25 +642,58 @@ mod tests {
         let app = harness.state();
         assert!(
             app.joins.iter().any(|j| {
-                (j.a.0 == "commande" && j.a.1 == "_parent_id" && j.b.0 == "client" && j.b.1 == "_id")
-                    || (j.b.0 == "commande" && j.b.1 == "_parent_id" && j.a.0 == "client" && j.a.1 == "_id")
+                (j.a.0 == "commande"
+                    && j.a.1 == "_parent_id"
+                    && j.b.0 == "client"
+                    && j.b.1 == "_id")
+                    || (j.b.0 == "commande"
+                        && j.b.1 == "_parent_id"
+                        && j.a.0 == "client"
+                        && j.a.1 == "_id")
             }),
             "liaison attendue"
         );
         let sql = app.build_visual_sql();
         assert!(
-            sql.contains("LEFT JOIN \"commande\" ON \"commande\".\"_parent_id\" = \"client\".\"_id\""),
+            sql.contains(
+                "LEFT JOIN \"commande\" ON \"commande\".\"_parent_id\" = \"client\".\"_id\""
+            ),
             "{sql}"
         );
+    }
+
+    #[test]
+    fn test_kittest_click_table_ouvre_les_donnees_sans_l_ajouter_au_canevas() {
+        let mut harness = kittest_harness!();
+        harness.run_steps(12);
+
+        harness.get_by_label_contains("client").click();
+        harness.run_steps(12);
+
+        let app = harness.state();
+        assert!(app.tab == Tab::Donnees);
+        assert_eq!(app.sel_table.as_deref(), Some("client"));
+        assert!(app.canvas.is_empty());
     }
 
     #[test]
     fn test_kittest_deplacer_boite_et_cocher_colonne() {
         let mut harness = kittest_harness!();
         harness.run_steps(12);
-        // poser les 2 tables par clic simple
-        for label in ["client", "commande"] {
-            harness.get_by_label_contains(label).click();
+        // Déposer les tables depuis la liste sur le canevas
+        for (label, target) in [
+            ("client", egui::pos2(380.0, 240.0)),
+            ("commande", egui::pos2(640.0, 240.0)),
+        ] {
+            let item = harness.get_by_label_contains(label);
+            let start = item.rect().center();
+            harness.drag_at(start);
+            harness.step();
+            harness.hover_at((start.to_vec2() + target.to_vec2()).to_pos2() / 2.0);
+            harness.step();
+            harness.hover_at(target);
+            harness.step();
+            harness.drop_at(target);
             harness.run_steps(12);
         }
         // cocher "nom" de client en cliquant sur son libellé
@@ -486,7 +702,10 @@ mod tests {
             .filter(|n| n.rect().center().x < 800.0)
             .collect();
         noms.sort_by(|a, b| {
-            a.rect().top().total_cmp(&b.rect().top()).then(a.rect().left().total_cmp(&b.rect().left()))
+            a.rect()
+                .top()
+                .total_cmp(&b.rect().top())
+                .then(a.rect().left().total_cmp(&b.rect().left()))
         });
         noms.first().unwrap().click();
         harness.run_steps(12);
@@ -502,7 +721,10 @@ mod tests {
             .filter(|n| n.rect().center().x < 800.0)
             .collect();
         titles.sort_by(|a, b| {
-            a.rect().top().total_cmp(&b.rect().top()).then(a.rect().left().total_cmp(&b.rect().left()))
+            a.rect()
+                .top()
+                .total_cmp(&b.rect().top())
+                .then(a.rect().left().total_cmp(&b.rect().left()))
         });
         // Barre de titre = bande haute de la fenêtre
         let wr = titles[0].rect();
@@ -528,15 +750,268 @@ mod tests {
     #[test]
     fn test_visual_sql_avec_liaison() {
         let app = base_app();
-                let sql = app.build_visual_sql();
+        let sql = app.build_visual_sql();
         assert!(sql.starts_with("SELECT"));
         assert!(sql.contains("FROM \"client\""), "{sql}");
         assert!(
-            sql.contains("LEFT JOIN \"commande\" ON \"commande\".\"_parent_id\" = \"client\".\"_id\""),
+            sql.contains(
+                "LEFT JOIN \"commande\" ON \"commande\".\"_parent_id\" = \"client\".\"_id\""
+            ),
             "{sql}"
         );
-        assert!(sql.contains("\"client\".\"nom\" AS \"client.nom\""), "{sql}");
-        assert!(sql.ends_with("LIMIT 1000"), "{sql}");
+        assert!(
+            sql.contains("\"client\".\"nom\" AS \"client.nom\""),
+            "{sql}"
+        );
+        assert!(!sql.contains("LIMIT"), "{sql}");
+    }
+
+    #[test]
+    fn test_colonnes_internes_cachees_mais_utilisables_en_jointure() {
+        let app = base_app();
+        let client_columns = app.db.as_ref().unwrap().columns("client");
+        let visible_columns = app.db.as_ref().unwrap().visible_columns("client");
+        assert!(client_columns.iter().any(|column| column == "_id"));
+        assert!(!visible_columns.iter().any(|column| column == "_id"));
+        assert!(!visible_columns.iter().any(|column| column == "_parent_id"));
+
+        let sql = app.build_visual_sql();
+        let select = sql.lines().next().unwrap();
+        assert!(!select.contains("client._id"));
+        assert!(!select.contains("commande._parent_id"));
+        assert!(sql.contains("\"commande\".\"_parent_id\" = \"client\".\"_id\""));
+    }
+
+    #[test]
+    fn test_sql_modifie_est_applique_au_canevas() {
+        let mut app = base_app();
+        let sql = r#"SELECT "client"."nom" AS "client.nom"
+            FROM "client"
+            WHERE "client"."nom" = 'Fall'
+            ORDER BY "client"."nom" DESC
+            LIMIT 17"#;
+
+        app.apply_visual_sql(sql).unwrap();
+
+        assert_eq!(app.canvas.len(), 1);
+        assert_eq!(app.canvas[0].name, "client");
+        assert_eq!(app.vq_limit, Some(17));
+        assert_eq!(app.vq_order.as_deref(), Some("client.nom"));
+        assert!(!app.vq_asc);
+        assert_eq!(app.vq_filters.len(), 1);
+        assert_eq!(app.vq_filters[0].val, "Fall");
+        assert!(app.canvas[0]
+            .cols
+            .iter()
+            .zip(&app.canvas[0].checked)
+            .any(|(column, checked)| column == "nom" && *checked));
+        assert_eq!(app.build_visual_sql(), app.vq_sql);
+    }
+
+    #[test]
+    fn test_sql_visuel_sans_limit_est_accepte() {
+        let mut app = base_app();
+        let sql = r#"SELECT "client"."nom" AS "client.nom" FROM "client""#;
+
+        app.apply_visual_sql(sql).unwrap();
+
+        assert_eq!(app.vq_limit, None);
+        assert!(!app.build_visual_sql().contains("LIMIT"));
+    }
+
+    #[test]
+    fn test_resultats_visuels_sont_charges_progressivement_sans_limit_sql() {
+        let mut app = base_app();
+        {
+            let db = app.db.as_mut().unwrap();
+            let transaction = db.conn.transaction().unwrap();
+            for index in 0..600 {
+                transaction
+                    .execute(
+                        "INSERT INTO client (nom) VALUES (?1)",
+                        [format!("Nom {index:04}")],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+        app.apply_visual_sql(
+            r#"SELECT "client"."nom" AS "client.nom" FROM "client" ORDER BY "client"."nom""#,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+
+        let wait_for_page = |app: &mut App| {
+            for _ in 0..600 {
+                app.poll_vq(&ctx);
+                if !app.vq_running {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!app.vq_running, "le chargement doit se terminer");
+        };
+
+        app.run_visual();
+        wait_for_page(&mut app);
+        let Some(Ok(result)) = &app.vq_res else {
+            panic!("la première tranche doit contenir un résultat");
+        };
+        assert_eq!(result.total_rows, 602);
+        assert_eq!(result.data.rows.len(), VQ_DEFAULT_PAGE_SIZE);
+        assert!(result.has_more);
+
+        while app.vq_has_more {
+            app.load_next_visual_page();
+            wait_for_page(&mut app);
+        }
+
+        let Some(Ok(result)) = &app.vq_res else {
+            panic!("le résultat chargé doit rester disponible");
+        };
+        assert_eq!(result.total_rows, 602);
+        assert_eq!(result.data.rows.len(), 602);
+        assert!(!result.has_more);
+    }
+
+    #[test]
+    fn test_sql_non_representable_ne_modifie_pas_le_canevas() {
+        let mut app = base_app();
+        let previous_sql = app.build_visual_sql();
+        let previous_tables: Vec<_> = app.canvas.iter().map(|table| table.name.clone()).collect();
+
+        assert!(app.apply_visual_sql("DELETE FROM client").is_err());
+
+        assert_eq!(
+            app.canvas
+                .iter()
+                .map(|table| table.name.clone())
+                .collect::<Vec<_>>(),
+            previous_tables
+        );
+        assert_eq!(app.build_visual_sql(), previous_sql);
+    }
+
+    #[test]
+    fn test_sql_genere_avec_sous_requetes_se_synchronise() {
+        let mut app = base_app();
+        for table in &app.canvas {
+            for (column, checked) in table.cols.iter().zip(&table.checked) {
+                if *checked && !crate::db::is_internal_column(column) {
+                    app.vq_group
+                        .insert(format!("{}.{}", table.name, column), "Regroupement".into());
+                }
+            }
+        }
+        let sql = app.build_visual_sql();
+        assert!(sql.contains("SELECT DISTINCT"));
+
+        app.apply_visual_sql(&sql).unwrap();
+
+        assert!(app.build_visual_sql().contains("SELECT DISTINCT"));
+        assert_eq!(app.joins.len(), 1);
+    }
+
+    #[test]
+    fn test_sql_edite_a_trois_tables_met_a_jour_le_canevas() {
+        let mut app = base_app();
+        app.db
+            .as_ref()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "CREATE TABLE Z_MIL (CD_MIL TEXT, LA_MIL TEXT);
+                 CREATE TABLE Z_com (CD_MIL TEXT, cd_com TEXT, la_com TEXT);
+                 CREATE TABLE Z_etab (CD_COM TEXT, CD_ETAB TEXT, NOM_ETABA TEXT);",
+            )
+            .unwrap();
+        let sql = r#"SELECT "Z_MIL"."LA_MIL" AS "Z_MIL.LA_MIL",
+                "Z_com"."la_com" AS "Z_com.la_com",
+                "Z_etab"."CD_ETAB" AS "Z_etab.CD_ETAB",
+                "Z_etab"."NOM_ETABA" AS "Z_etab.NOM_ETABA"
+            FROM (SELECT DISTINCT "CD_MIL", "LA_MIL" FROM "Z_MIL") AS "Z_MIL"
+            LEFT JOIN (SELECT DISTINCT "CD_MIL", "cd_com", "la_com" FROM "Z_com") AS "z_com"
+                ON "z_com"."CD_MIL" = "Z_MIL"."CD_MIL"
+            LEFT JOIN (SELECT DISTINCT "CD_COM", "CD_ETAB", "NOM_ETABA" FROM "Z_etab") AS "z_etab"
+                ON "z_etab"."CD_COM" = "z_com"."cd_com"
+            GROUP BY "Z_MIL"."LA_MIL", "Z_com"."la_com",
+                "Z_etab"."CD_ETAB", "Z_etab"."NOM_ETABA""#;
+
+        app.apply_visual_sql(sql).unwrap();
+
+        assert_eq!(
+            app.canvas
+                .iter()
+                .map(|table| table.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Z_MIL", "Z_com", "Z_etab"]
+        );
+        assert_eq!(app.joins.len(), 2);
+        assert_eq!(app.joins[1].a, ("Z_etab".into(), "CD_COM".into()));
+        assert_eq!(app.vq_group.len(), 4);
+        assert_eq!(app.vq_limit, None);
+        assert!(!app.build_visual_sql().contains("LIMIT"));
+    }
+
+    #[test]
+    fn test_sql_genere_avec_criteres_se_synchronise() {
+        let mut app = base_app();
+        app.vq_filters = vec![
+            Filter {
+                col: "client.nom".into(),
+                op: "est vide".into(),
+                val: String::new(),
+            },
+            Filter {
+                col: "commande.montant".into(),
+                op: ">".into(),
+                val: "10".into(),
+            },
+            Filter {
+                col: "client.nom".into(),
+                op: "contient".into(),
+                val: "Fall".into(),
+            },
+        ];
+        let sql = app.build_visual_sql();
+
+        app.apply_visual_sql(&sql).unwrap();
+
+        assert!(app
+            .vq_filters
+            .iter()
+            .any(|filter| filter.col == "client.nom" && filter.op == "est vide"));
+        assert!(app.vq_filters.iter().any(|filter| {
+            filter.col == "commande.montant" && filter.op == ">" && filter.val == "10"
+        }));
+        assert!(app.vq_filters.iter().any(|filter| {
+            filter.col == "client.nom" && filter.op == "contient" && filter.val == "Fall"
+        }));
+    }
+
+    #[test]
+    fn test_sql_genere_avec_having_se_synchronise() {
+        let mut app = base_app();
+        app.vq_group.insert("client.nom".into(), "Compte".into());
+        app.vq_filters.push(Filter {
+            col: "client.nom".into(),
+            op: ">".into(),
+            val: "1".into(),
+        });
+        let sql = app.build_visual_sql();
+        assert!(sql.contains("HAVING COUNT"));
+        assert!(!sql.contains("WHERE COUNT"));
+
+        app.apply_visual_sql(&sql).unwrap();
+
+        assert_eq!(
+            app.vq_group.get("client.nom").map(String::as_str),
+            Some("Compte")
+        );
+        assert!(app
+            .vq_filters
+            .iter()
+            .any(|filter| { filter.col == "client.nom" && filter.op == ">" && filter.val == "1" }));
     }
 
     #[test]
@@ -550,7 +1025,10 @@ mod tests {
         app.vq_order = Some("client.nom".into());
         app.vq_asc = false;
         let sql = app.build_visual_sql();
-        assert!(sql.contains("WHERE \"commande\".\"montant\" > 1000"), "{sql}");
+        assert!(
+            sql.contains("WHERE \"commande\".\"montant\" > 1000"),
+            "{sql}"
+        );
         assert!(sql.contains("ORDER BY \"client\".\"nom\" DESC"), "{sql}");
     }
 
@@ -559,7 +1037,8 @@ mod tests {
         let app = base_app();
         let mut app = app;
         app.add_table_to_canvas("client");
-        app.vq_group.insert("client.id".into(), "Regroupement".into());
+        app.vq_group
+            .insert("client.id".into(), "Regroupement".into());
         let sql = app.build_visual_sql();
         assert!(
             sql.contains("SELECT DISTINCT"),
@@ -573,36 +1052,36 @@ mod tests {
         let app = base_app();
         let mut app = app;
         app.add_table_to_canvas("client");
-        app.vq_group.insert("client.id".into(), "Regroupement".into());
+        app.vq_group
+            .insert("client.id".into(), "Regroupement".into());
         app.vq_group.insert("client.nom".into(), "Compte".into());
         let sql = app.build_visual_sql();
         assert!(sql.contains("COUNT"), "COUNT attendu dans : {sql}");
-        assert!(sql.to_uppercase().contains("LIMIT 1000"));
+        assert!(!sql.to_uppercase().contains("LIMIT"));
     }
 
     #[test]
     fn test_grille_critères_texte() {
         // Le texte de la grille devient un filtre
         let mut app = base_app();
-        app.vq_crit.insert("client.nom".into(), "contient Fall".into());
-        app.vq_crit.insert("commande.montant".into(), ">= 100".into());
+        app.vq_crit
+            .insert("client.nom".into(), "contient Fall".into());
+        app.vq_crit
+            .insert("commande.montant".into(), ">= 100".into());
         app.vq_crit.insert("client._id".into(), "est vide".into());
         app.sync_criteria();
-        assert!(
-            app.vq_filters
-                .iter()
-                .any(|f| f.col == "client.nom" && f.op == "contient" && f.val == "Fall")
-        );
-        assert!(
-            app.vq_filters
-                .iter()
-                .any(|f| f.col == "commande.montant" && f.op == "≥" && f.val == "100")
-        );
-        assert!(
-            app.vq_filters
-                .iter()
-                .any(|f| f.col == "client._id" && f.op == "est vide")
-        );
+        assert!(app
+            .vq_filters
+            .iter()
+            .any(|f| f.col == "client.nom" && f.op == "contient" && f.val == "Fall"));
+        assert!(app
+            .vq_filters
+            .iter()
+            .any(|f| f.col == "commande.montant" && f.op == "≥" && f.val == "100"));
+        assert!(app
+            .vq_filters
+            .iter()
+            .any(|f| f.col == "client._id" && f.op == "est vide"));
         // Texte vide -> filtre retiré
         app.vq_crit.insert("client.nom".into(), String::new());
         app.sync_criteria();
@@ -613,11 +1092,23 @@ mod tests {
     fn test_visual_sql_trois_types_de_liaison() {
         let mut app = base_app();
         app.joins[0].kind = JoinKind::Interne;
-        assert!(app.build_visual_sql().contains("INNER JOIN"), "{:?}", app.build_visual_sql());
+        assert!(
+            app.build_visual_sql().contains("INNER JOIN"),
+            "{:?}",
+            app.build_visual_sql()
+        );
         app.joins[0].kind = JoinKind::Gauche;
-        assert!(app.build_visual_sql().contains("LEFT JOIN"), "{:?}", app.build_visual_sql());
+        assert!(
+            app.build_visual_sql().contains("LEFT JOIN"),
+            "{:?}",
+            app.build_visual_sql()
+        );
         app.joins[0].kind = JoinKind::Droite;
-        assert!(app.build_visual_sql().contains("RIGHT JOIN"), "{:?}", app.build_visual_sql());
+        assert!(
+            app.build_visual_sql().contains("RIGHT JOIN"),
+            "{:?}",
+            app.build_visual_sql()
+        );
     }
 
     #[test]

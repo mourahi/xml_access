@@ -1,9 +1,63 @@
 //! Onglet « Requête visuelle » : canevas style Access, grille QBE,
 //! liaisons et sous-onglets Données / SQL.
-use eframe::egui;
 use super::super::{
-    export_csv, format_criteria, split_qualified, App, CvJoin, IfSelected, JoinKind, JoinPayload, TablePayload, VqView, show_error, show_result_scroll,
+    export_csv, format_criteria, show_error, show_result_grid, split_qualified, App, CvJoin,
+    IfSelected, JoinKind, JoinPayload, Tab, TablePayload, VqView, VQ_PREFETCH_ROWS,
+    VQ_RESULT_ROW_HEIGHT,
 };
+use eframe::egui;
+
+fn result_batch_size(viewport_height: f32) -> usize {
+    let usable_height = (viewport_height - 190.0).max(VQ_RESULT_ROW_HEIGHT);
+    let visible_rows = (usable_height / VQ_RESULT_ROW_HEIGHT).ceil() as usize;
+    visible_rows
+        .saturating_add(VQ_PREFETCH_ROWS + 1)
+        .clamp(VQ_PREFETCH_ROWS + 1, 100)
+}
+
+fn visible_link_rect(row: egui::Rect, viewport: egui::Rect) -> Option<egui::Rect> {
+    let visible = row.intersect(viewport);
+    visible.is_positive().then_some(visible)
+}
+
+fn link_anchor_rect(row: egui::Rect, viewport: egui::Rect) -> Option<egui::Rect> {
+    let left = row.left().max(viewport.left());
+    let right = row.right().min(viewport.right());
+    if right <= left {
+        return None;
+    }
+
+    let y = row.center().y.clamp(viewport.top(), viewport.bottom());
+    Some(egui::Rect::from_min_max(
+        egui::pos2(left, y),
+        egui::pos2(right, y),
+    ))
+}
+
+fn required_canvas_height(canvas_top: f32, window_bottoms: impl IntoIterator<Item = f32>) -> f32 {
+    window_bottoms
+        .into_iter()
+        .fold(300.0_f32, |height, bottom| {
+            height.max(bottom - canvas_top + 12.0)
+        })
+}
+
+pub(crate) fn xml_source_color(source_id: i64) -> egui::Color32 {
+    let hue = (source_id.saturating_sub(1) as f64 * 0.618_033_988_749_894_9).fract() as f32;
+    let sector = hue * 6.0;
+    let chroma = 0.72;
+    let x = chroma * (1.0 - (sector.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match sector as u8 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let channel = |value: f32| ((value + 0.2) * 255.0) as u8;
+    egui::Color32::from_rgb(channel(r), channel(g), channel(b))
+}
 
 impl App {
     pub(crate) fn ui_visual(&mut self, ctx: &egui::Context) {
@@ -16,6 +70,7 @@ impl App {
             });
             return;
         }
+        self.vq_page_size = result_batch_size(ctx.content_rect().height());
 
         // ---------------- Liste des tables (droite) ----------------
         // Liste des tables à gauche, identique à celle de l'onglet Données
@@ -25,29 +80,55 @@ impl App {
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.heading("  Tables");
+                ui.weak("Cliquer : données · Glisser : canevas");
                 if ui.button("Actualiser").clicked() {
                     self.refresh_tables();
                     self.table_dirty = true;
                 }
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for t in self.tables.clone() {
-                        let selected = self.canvas.iter().any(|c| c.name == t.name);
-                        let resp = self.table_list_row(ui, &t, selected);
-                        if resp.drag_started() {
-                            egui::DragAndDrop::set_payload(ctx, TablePayload(t.name.clone()));
+                egui::ScrollArea::vertical()
+                    .id_salt("vq_sidebar_items")
+                    .show(ui, |ui| {
+                        let tables = self.tables_by_xml_source();
+                        for t in tables {
+                            let selected = self.canvas.iter().any(|c| c.name == t.name);
+                            let resp = self.table_list_row(ui, &t, selected);
+                            if resp.drag_started() {
+                                egui::DragAndDrop::set_payload(ctx, TablePayload(t.name.clone()));
+                            }
+                            if resp.clicked() {
+                                self.sel_table = Some(t.name.clone());
+                                self.table_dirty = true;
+                                self.tab = Tab::Donnees;
+                            }
                         }
-                        if resp.clicked() {
-                            self.add_table_to_canvas(&t.name);
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.heading("Requêtes");
+                        let mut selected_query = None;
+                        for query in &self.saved_queries {
+                            if ui
+                                .selectable_label(
+                                    self.active_saved_query == Some(query.id),
+                                    &query.name,
+                                )
+                                .clicked()
+                            {
+                                selected_query = Some(query.clone());
+                            }
                         }
-                    }
-                });
+                        if let Some(query) = selected_query {
+                            self.open_saved_query(&query);
+                        }
+                    });
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // Barre d'outils
+                let mut export_requested = false;
             ui.horizontal(|ui| {
-                ui.heading("Requête visuelle");
+                ui.heading("Requête visuelle")
+                    .on_hover_text("Déplacez une table en faisant glisser sa barre de titre.");
                 // Bascule Visuel / Données / SQL (comme les onglets du haut)
                 for (v, name) in [
                     (VqView::Visuel, "Visuel"),
@@ -56,6 +137,9 @@ impl App {
                 ] {
                     let b = ui.add(egui::Button::new(name).if_selected(self.vq_view == v));
                     if b.clicked() {
+                        if v == VqView::Sql && !self.vq_sql_dirty {
+                            self.vq_sql = self.build_visual_sql();
+                        }
                         self.vq_view = v;
                     }
                 }
@@ -67,71 +151,198 @@ impl App {
                         .min_size(egui::vec2(120.0, 28.0)),
                 );
                 if run.clicked() {
+                    self.vq_append_page = false;
+                    self.refresh_query_cache = self.active_saved_query.is_some();
                     self.run_visual();
                 }
-                if ui.add_enabled(!self.vq_running, egui::Button::new("Exporter CSV")).clicked() {
-                    if let Some(Ok((res, _))) = &self.vq_res {
-                        export_csv(&res.cols, &res.rows);
-                    }
+                if ui
+                    .add_enabled(
+                        !self.vq_running
+                            && !self.vq_sql_dirty
+                            && self.vq_res.as_ref().is_some_and(Result::is_ok)
+                            && self.csv_export_rx.is_none(),
+                        egui::Button::new("CSV"),
+                    )
+                    .on_hover_text("Exporter toutes les lignes de la requête exécutée")
+                    .clicked()
+                {
+                    export_requested = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Vider le canevas").clicked() {
+                    if ui.button("Sauvegarder").clicked() {
+                        self.save_query_name = self
+                            .active_saved_query
+                            .and_then(|id| {
+                                self.saved_queries
+                                    .iter()
+                                    .find(|query| query.id == id)
+                            })
+                            .map(|query| query.name.clone())
+                            .unwrap_or_default();
+                        self.save_query_dialog = true;
+                    }
+                    if let Some(Ok(result)) = &self.vq_res {
+                        ui.strong(format!("Total : {}", result.total_rows))
+                            .on_hover_text("Nombre total de lignes retournées par la requête");
+                    }
+                    if ui.button("Vider").on_hover_text("Vider le canevas").clicked() {
                         self.canvas.clear();
                         self.joins.clear();
                         self.selected_join = None;
                         self.vq_filters.clear();
                         self.vq_group.clear();
                         self.vq_order = None;
+                        self.vq_limit = None;
+                        self.vq_has_more = false;
+                        self.vq_append_page = false;
                         self.vq_res = None;
+                        self.active_saved_query = None;
+                        self.refresh_query_cache = false;
                     }
-                    ui.label(format!(
-                        "{} table(s) · {} liaison(s)",
-                        self.canvas.len(),
-                        self.joins.len()
-                    ));
                 });
             });
+            if export_requested {
+                let export = self.db.as_ref().map(|db| {
+                    let saved_query_id = self.active_saved_query.filter(|id| {
+                        self.saved_queries
+                            .iter()
+                            .any(|query| query.id == *id && query.sql == self.vq_sql)
+                    });
+                    export_csv(
+                        db.path.clone(),
+                        self.vq_sql.clone(),
+                        saved_query_id,
+                    )
+                });
+                if let Some(rx) = export {
+                    self.track_csv_export(rx);
+                }
+            }
             ui.separator();
 
             if self.vq_view == VqView::Visuel {
             // ---------------- Canevas ----------------
-            let (crect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 300.0), egui::Sense::hover());
+            let canvas_top = ui.available_rect_before_wrap().top();
+            let window_bottoms = self.canvas.iter().map(|table| {
+                let id = egui::Id::new(("cv_win", table.name.clone()));
+                ctx.memory(|memory| memory.area_rect(id))
+                    .map(|rect| rect.bottom())
+                    .unwrap_or(canvas_top + table.pos.y + 320.0)
+            });
+            let canvas_height = required_canvas_height(canvas_top, window_bottoms);
+            let (crect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), canvas_height),
+                egui::Sense::hover(),
+            );
             ui.painter_at(crect).rect_filled(crect, 6.0, egui::Color32::from_rgb(22, 24, 28));
 
             let pointer = ctx.input(|i| i.pointer.interact_pos());
             let released = ctx.input(|i| i.pointer.any_released());
 
             // Peintre au-dessus des fenêtres : traits de liaison + fantôme
-            let ov = ctx.layer_painter(egui::LayerId::new(
+            let ov = ctx
+                .layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("cv_overlay"),
-            ));
+                ))
+                .with_clip_rect(crect);
 
             let mut col_rects: Vec<((String, String), egui::Rect)> = Vec::new();
+            let mut link_rects: Vec<((String, String), egui::Rect)> = Vec::new();
             let mut removed_table: Option<String> = None;
             let mut remove_join: Option<usize> = None;
             // changements de la ligne Regroupement à appliquer après la boucle
             let mut group_changes: Vec<(String, String, bool)> = Vec::new();
+            let show_internal_columns = self.show_internal_columns;
 
             // Boîtes de tables = vraies fenêtres egui, déplaçables par leur barre de titre
             for t in &mut self.canvas {
                 let win_id = egui::Id::new(("cv_win", t.name.clone()));
+                let source_id = self
+                    .tables
+                    .iter()
+                    .find(|table| table.name == t.name)
+                    .and_then(|table| table.source_id);
+                let source_color = source_id
+                    .map(xml_source_color)
+                    .unwrap_or(egui::Color32::from_rgb(150, 155, 165));
+                let title_font = ctx.style().text_styles[&egui::TextStyle::Heading].clone();
+                let mut title = egui::text::LayoutJob::default();
+                title.append(
+                    "●",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(10.0),
+                        color: source_color,
+                        ..Default::default()
+                    },
+                );
+                title.append(" ", 0.0, egui::TextFormat::default());
+                title.append(
+                    &t.name,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: title_font.clone(),
+                        color: egui::Color32::WHITE,
+                        ..Default::default()
+                    },
+                );
+                let visible_indices: Vec<usize> = t
+                    .cols
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, column)| {
+                        (show_internal_columns || !crate::db::is_internal_column(column))
+                            .then_some(i)
+                    })
+                    .collect();
+                let widest_label = ctx.fonts_mut(|fonts| {
+                    let title_width = fonts
+                        .layout_no_wrap(
+                            t.name.clone(),
+                            title_font,
+                            egui::Color32::WHITE,
+                        )
+                        .size()
+                        .x;
+                    visible_indices
+                        .iter()
+                        .map(|&i| {
+                            fonts
+                                .layout_no_wrap(
+                                    t.cols[i].clone(),
+                                    egui::FontId::monospace(12.0),
+                                    egui::Color32::WHITE,
+                                )
+                                .size()
+                                .x
+                        })
+                        .fold(title_width, f32::max)
+                });
+                let content_width = widest_label + 40.0;
+                let window_width = content_width + 20.0;
                 let mut open = true;
-                egui::Window::new(t.name.clone())
+                egui::Window::new(title)
                     .id(win_id)
                     .open(&mut open)
                     .default_pos(crect.min + t.pos)
-                    .default_width(230.0)
-                    .min_width(170.0)
+                    .default_width(window_width)
+                    .min_width(window_width)
+                    .max_width(window_width)
+                    .default_height(260.0)
+                    .min_height(140.0)
                     .collapsible(false)
-                    .resizable(false)
+                    .movable(true)
+                    .resizable([false, true])
                     .frame(
                         egui::Frame::new()
                             .fill(egui::Color32::from_rgb(40, 44, 52))
                             .corner_radius(6.0)
                             .inner_margin(8.0)
-                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 78, 90))),
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(70, 78, 90),
+                            )),
                     )
                     .show(ctx, |ui| {
                         // Colonnes dans une zone défilante : les grandes tables
@@ -140,13 +351,14 @@ impl App {
                         // sélectionne, la faire glisser crée une liaison.
                         egui::ScrollArea::vertical()
                             .id_salt(win_id.with("cols"))
-                            .max_height(200.0)
+                            .max_height(ui.available_height())
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                // Largeur de contenu fixe : traits et zones de
-                                // liaison uniformes, dans les limites de la boîte
-                                ui.set_min_width(210.0);
+                                let column_viewport = ui.clip_rect();
+                                ui.set_min_width(content_width);
                                 // Ligne "*" : toutes les colonnes
-                                let all_on = t.checked.iter().all(|&b| b);
+                                let all_on = !visible_indices.is_empty()
+                                    && visible_indices.iter().all(|&i| t.checked[i]);
                                 let star = ui.add(
                                     egui::Label::new(
                                         egui::RichText::new("*")
@@ -164,7 +376,9 @@ impl App {
                                 );
                                 if star.clicked() {
                                     let v = !all_on;
-                                    t.checked.iter_mut().for_each(|b| *b = v);
+                                    for &i in &visible_indices {
+                                        t.checked[i] = v;
+                                    }
                                 }
                                 let sr = star.rect;
                                 let sr_right = ui.min_rect().right().max(sr.right());
@@ -173,7 +387,8 @@ impl App {
                                     sr.bottom(),
                                     egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(225, 227, 232)),
                                 );
-                                for (i, c) in t.cols.clone().into_iter().enumerate() {
+                                for i in visible_indices {
+                                    let c = t.cols[i].clone();
                                     // Case à cocher + nom de colonne, aligné à gauche
                                     let row = ui.horizontal(|ui| {
                                         let mut on = t.checked[i];
@@ -218,8 +433,13 @@ impl App {
                                         lr.bottom(),
                                         egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(225, 227, 232)),
                                     );
-                                    // rect complet de la ligne pour les liaisons et le dépôt
-                                    col_rects.push(((t.name.clone(), c.clone()), lr));
+                                    let key = (t.name.clone(), c.clone());
+                                    if let Some(anchor) = link_anchor_rect(lr, column_viewport) {
+                                        link_rects.push((key.clone(), anchor));
+                                    }
+                                    if let Some(visible_row) = visible_link_rect(lr, column_viewport) {
+                                        col_rects.push((key, visible_row));
+                                    }
                                 }
                             });
                     });
@@ -235,6 +455,14 @@ impl App {
                     t.pos = rect.min - crect.min;
                 }
             }
+            let current_window_bottoms = self.canvas.iter().filter_map(|table| {
+                let id = egui::Id::new(("cv_win", table.name.clone()));
+                ctx.memory(|memory| memory.area_rect(id).map(|rect| rect.bottom()))
+            });
+            let current_canvas_height = required_canvas_height(crect.top(), current_window_bottoms);
+            if (current_canvas_height - crect.height()).abs() > 1.0 {
+                ctx.request_repaint();
+            }
 
             for (tn, cn, on) in group_changes {
                 self.sync_col_group(&tn, &cn, on);
@@ -247,8 +475,8 @@ impl App {
                 }
             }
             for (ji, j) in self.joins.iter().enumerate() {
-                let ra = col_rects.iter().find(|(k, _)| *k == j.a).map(|(_, r)| *r);
-                let rb = col_rects.iter().find(|(k, _)| *k == j.b).map(|(_, r)| *r);
+                let ra = link_rects.iter().find(|(k, _)| *k == j.a).map(|(_, r)| *r);
+                let rb = link_rects.iter().find(|(k, _)| *k == j.b).map(|(_, r)| *r);
                 if let (Some(ra), Some(rb)) = (ra, rb) {
                     let ca = ra.center();
                     let cb = rb.center();
@@ -494,7 +722,15 @@ impl App {
                     let opts: Vec<(String, String)> = self
                         .canvas
                         .iter()
-                        .flat_map(|t| t.cols.iter().map(move |c| (t.name.clone(), c.clone())))
+                        .flat_map(|t| {
+                            t.cols
+                                .iter()
+                                .filter(|c| {
+                                    self.show_internal_columns
+                                        || !crate::db::is_internal_column(c)
+                                })
+                                .map(move |c| (t.name.clone(), c.clone()))
+                        })
                         .map(|(tn, c)| (format!("{tn}.{c}"), format!("{tn}.{c}")))
                         .collect();
                     let mut a = format!("{}.{}", self.joins[ji].a.0, self.joins[ji].a.1);
@@ -555,6 +791,8 @@ impl App {
             }
 
             // ---------------- Grille de requête (style Access) ----------------
+            ui.add_space(10.0);
+            ui.separator();
             ui.add_space(8.0);
             ui.group(|ui| {
                 ui.heading("Grille de requête");
@@ -562,7 +800,9 @@ impl App {
                 let mut fields: Vec<(String, String)> = Vec::new();
                 for t in &self.canvas {
                     for (c, on) in t.cols.iter().zip(&t.checked) {
-                        if *on {
+                        if *on
+                            && (self.show_internal_columns || !crate::db::is_internal_column(c))
+                        {
                             fields.push((t.name.clone(), c.clone()));
                         }
                     }
@@ -731,14 +971,6 @@ impl App {
                         self.sync_criteria();
                     }
                 }
-                ui.horizontal(|ui| {
-                    ui.label("Limiter à");
-                    ui.add(
-                        egui::DragValue::new(&mut self.vq_limit)
-                            .range(1..=100000)
-                            .suffix(" lignes"),
-                    );
-                });
             });
 
             } // fin vue Visuel
@@ -746,51 +978,178 @@ impl App {
             // Vue Données : résultat de l'exécution
             if self.vq_view == VqView::Donnees {
                 ui.add_space(4.0);
-                if let Some(Ok((_, msg))) = &self.vq_res {
-                    ui.weak(msg);
-                }
                 ui.separator();
-                if self.vq_running {
+                if self.vq_running && self.vq_res.is_none() {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Exécution de la requête en cours…");
                     });
                 } else {
-                    match self.vq_res.clone() {
-                        Some(Ok((r, _msg))) => show_result_scroll(ui, &r, None),
-                        Some(Err(e)) => show_error(ui, &e),
+                    if self.vq_running {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Chargement des lignes suivantes…");
+                        });
+                    }
+                    let mut load_next_page = false;
+                    match self.vq_res.as_ref() {
+                        Some(Ok(result)) => {
+                            load_next_page = show_result_grid(ui, &result.data);
+                        }
+                        Some(Err(e)) => show_error(ui, e),
                         None => {
                             ui.add_space(6.0);
                             ui.weak("Cliquez sur « Exécuter » dans la vue Visuel pour voir le résultat ici.");
                         }
+
+                    }
+                    if load_next_page && self.vq_has_more && !self.vq_running {
+                        self.load_next_visual_page();
                     }
                 }
             }
 
-            // Vue SQL : traduction en direct du canevas et de la grille
+            // Vue SQL : édition du SQL et synchronisation vers le canevas
             if self.vq_view == VqView::Sql {
-                let sql = self.build_visual_sql();
-                self.vq_sql = sql.clone();
                 ui.add_space(4.0);
+                let mut apply = false;
+                let mut reset = false;
                 ui.horizontal(|ui| {
                     if ui.button("Copier").clicked() {
-                        ui.ctx().copy_text(sql.clone());
+                        ui.ctx().copy_text(self.vq_sql.clone());
                     }
-                    ui.weak("— traduction en direct du canevas et de la grille");
+                    if ui.button("Appliquer au visuel").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Réinitialiser").clicked() {
+                        reset = true;
+                    }
+                    ui.weak(if self.vq_sql_dirty {
+                        "Modifié — appliquez pour synchroniser le canevas"
+                    } else {
+                        "Les modifications sont répercutées dans le canevas après application"
+                    });
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("vq_sql_view")
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.vq_sql.clone())
+                        let response = ui.add(
+                            egui::TextEdit::multiline(&mut self.vq_sql)
                                 .desired_rows(12)
                                 .desired_width(f32::INFINITY)
-                                .font(egui::TextStyle::Monospace)
-                                .interactive(false),
+                                .font(egui::TextStyle::Monospace),
                         );
+                        if response.changed() {
+                            self.vq_sql_dirty = true;
+                        }
                     });
+                if reset {
+                    self.vq_sql = self.build_visual_sql();
+                    self.vq_sql_dirty = false;
+                } else if apply {
+                    let sql = self.vq_sql.clone();
+                    if let Err(e) = self.apply_visual_sql(&sql) {
+                        self.status = format!("SQL non appliqué : {e}");
+                    }
+                }
+            }
+
+            if self.save_query_dialog {
+                let mut save = false;
+                let mut cancel = false;
+                egui::Modal::new(egui::Id::new("save_visual_query")).show(ctx, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.heading("Enregistrer la requête");
+                    ui.label("Nom de la requête :");
+                    let name = ui.add(
+                        egui::TextEdit::singleline(&mut self.save_query_name)
+                            .desired_width(300.0)
+                            .hint_text("Ex. Élèves par établissement"),
+                    );
+                    name.request_focus();
+                    ui.horizontal(|ui| {
+                        save = ui.button("Enregistrer").clicked()
+                            || (name.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                        cancel = ui.button("Annuler").clicked();
+                    });
+                });
+                if save {
+                    self.save_visual_query();
+                } else if cancel {
+                    self.save_query_dialog = false;
+                }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        link_anchor_rect, required_canvas_height, result_batch_size, visible_link_rect,
+        xml_source_color,
+    };
+    use crate::app::VQ_PREFETCH_ROWS;
+    use eframe::egui;
+
+    #[test]
+    fn result_batch_size_depends_on_viewport_height() {
+        let short = result_batch_size(480.0);
+        let tall = result_batch_size(900.0);
+
+        assert!(short > VQ_PREFETCH_ROWS);
+        assert!(tall > short);
+        assert!(tall <= 100);
+        assert_eq!(result_batch_size(0.0), VQ_PREFETCH_ROWS + 2);
+        assert!(result_batch_size(10_000.0) <= 100);
+    }
+
+    #[test]
+    fn les_lignes_hors_de_la_zone_defilante_ne_sont_pas_des_ancrages() {
+        let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        let hidden = egui::Rect::from_min_max(egui::pos2(10.0, -20.0), egui::pos2(90.0, -5.0));
+        let partial = egui::Rect::from_min_max(egui::pos2(10.0, 90.0), egui::pos2(120.0, 110.0));
+
+        assert!(visible_link_rect(hidden, viewport).is_none());
+        let visible = visible_link_rect(partial, viewport).unwrap();
+        assert_eq!(visible.min, egui::pos2(10.0, 90.0));
+        assert_eq!(visible.max, egui::pos2(100.0, 100.0));
+    }
+
+    #[test]
+    fn les_liaisons_restent_ancrees_au_bord_pour_les_colonnes_cachees() {
+        let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        let hidden_above =
+            egui::Rect::from_min_max(egui::pos2(10.0, -20.0), egui::pos2(90.0, -5.0));
+        let hidden_below =
+            egui::Rect::from_min_max(egui::pos2(10.0, 105.0), egui::pos2(90.0, 120.0));
+        let visible = egui::Rect::from_min_max(egui::pos2(10.0, 30.0), egui::pos2(90.0, 50.0));
+
+        assert_eq!(
+            link_anchor_rect(visible, viewport).unwrap().center().y,
+            visible.center().y
+        );
+        assert_eq!(
+            link_anchor_rect(hidden_above, viewport).unwrap().center().y,
+            viewport.top()
+        );
+        assert_eq!(
+            link_anchor_rect(hidden_below, viewport).unwrap().center().y,
+            viewport.bottom()
+        );
+    }
+
+    #[test]
+    fn les_tables_d_une_meme_source_partagent_une_couleur() {
+        assert_eq!(xml_source_color(1), xml_source_color(1));
+        assert_ne!(xml_source_color(1), xml_source_color(2));
+    }
+
+    #[test]
+    fn le_canevas_reserve_la_place_des_fenetres_avant_la_grille() {
+        assert_eq!(required_canvas_height(100.0, []), 300.0);
+        assert_eq!(required_canvas_height(100.0, [480.0]), 392.0);
     }
 }

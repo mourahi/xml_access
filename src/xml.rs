@@ -19,6 +19,37 @@ impl Node {
     }
 }
 
+fn is_namespace_schema(value: &str) -> bool {
+    value.trim().starts_with("http://tempuri.org/") && value.trim().ends_with(".xsd")
+}
+
+fn strip_namespace_metadata(node: &mut Node) -> bool {
+    let mut removed_metadata = false;
+    node.children.retain_mut(|child| {
+        if child.tag.eq_ignore_ascii_case("xmlns")
+            && child.children.is_empty()
+            && child.attrs.is_empty()
+            && is_namespace_schema(&child.text)
+        {
+            removed_metadata = true;
+            return false;
+        }
+
+        let metadata_only = strip_namespace_metadata(child);
+        if metadata_only {
+            removed_metadata = true;
+            false
+        } else {
+            true
+        }
+    });
+
+    removed_metadata
+        && node.attrs.is_empty()
+        && node.text.trim().is_empty()
+        && node.children.is_empty()
+}
+
 // ---------------------------------------------------------------------------
 // Analyse du fichier XML
 // ---------------------------------------------------------------------------
@@ -62,7 +93,12 @@ pub fn parse_xml(content: &[u8]) -> Result<Node, String> {
                         .to_string();
                     attrs.push((key, val));
                 }
-                stack.push(Node { tag, attrs, text: String::new(), children: Vec::new() });
+                stack.push(Node {
+                    tag,
+                    attrs,
+                    text: String::new(),
+                    children: Vec::new(),
+                });
             }
             Ok(Event::Empty(e)) => {
                 let tag = local_name(e.name().as_ref());
@@ -79,7 +115,12 @@ pub fn parse_xml(content: &[u8]) -> Result<Node, String> {
                         .to_string();
                     attrs.push((key, val));
                 }
-                let node = Node { tag, attrs, text: String::new(), children: Vec::new() };
+                let node = Node {
+                    tag,
+                    attrs,
+                    text: String::new(),
+                    children: Vec::new(),
+                };
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(node),
                     None => root = Some(node),
@@ -146,7 +187,13 @@ struct Registry {
 fn sanitize(name: &str) -> String {
     let mut s: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if s.is_empty() {
         s = "col".into();
@@ -163,7 +210,11 @@ impl Registry {
             return i;
         }
         let name = tag.to_string();
-        self.tables.push(TSpec { name, cols: Vec::new(), types: Vec::new() });
+        self.tables.push(TSpec {
+            name,
+            cols: Vec::new(),
+            types: Vec::new(),
+        });
         let i = self.tables.len() - 1;
         self.map.insert(tag.to_string(), i);
         i
@@ -190,7 +241,11 @@ impl Registry {
             name = format!("{base}_{n}");
             n += 1;
         }
-        t.cols.push(ColSpec { kind, source: source.to_string(), name });
+        t.cols.push(ColSpec {
+            kind,
+            source: source.to_string(),
+            name,
+        });
         t.types.push(0);
     }
 
@@ -222,7 +277,7 @@ fn coerce(s: &str) -> SqlValue {
     SqlValue::Text(t.to_string())
 }
 
-/// Première passe : recenser les tables et leurs colonnes
+/// Recenser les colonnes et inférer les types dans le même parcours.
 fn collect(reg: &mut Registry, elem: &Node) {
     let ti = reg.table_for(&elem.tag);
     for (k, _) in &elem.attrs {
@@ -234,38 +289,35 @@ fn collect(reg: &mut Registry, elem: &Node) {
     for c in &elem.children {
         if c.is_leaf() {
             reg.add_col(ti, ColKind::LeafChild, &c.tag);
-        } else {
+        }
+    }
+    infer_row(reg, ti, elem);
+    for c in &elem.children {
+        if !c.is_leaf() {
             collect(reg, c);
         }
     }
 }
 
-/// Deuxième passe : inférer le type de chaque colonne (majorité des valeurs)
-fn infer(reg: &mut Registry, elem: &Node) {
-    let ti = reg.table_for(&elem.tag);
-    // Clone la liste des colonnes pour éviter les conflits d'emprunt
-    let cols: Vec<ColSpec> = reg.tables[ti].cols.clone();
-    let values = extract_row_values(&cols, elem);
-    for (i, v) in values.iter().enumerate() {
-        let k = match v {
-            SqlValue::Null => None,
-            SqlValue::Integer(_) => Some(1u8),
-            SqlValue::Real(_) => Some(2u8),
-            SqlValue::Text(_) => Some(0u8),
-            SqlValue::Blob(_) => Some(0u8),
-        };
-        if let Some(k) = k {
-            let t = &mut reg.tables[ti];
+fn infer_row(reg: &mut Registry, ti: usize, elem: &Node) {
+    let kinds = {
+        let table = &reg.tables[ti];
+        extract_row_values(&table.cols, elem)
+            .into_iter()
+            .map(|value| match value {
+                SqlValue::Null => None,
+                SqlValue::Integer(_) => Some(1u8),
+                SqlValue::Real(_) => Some(2u8),
+                SqlValue::Text(_) | SqlValue::Blob(_) => Some(0u8),
+            })
+            .collect::<Vec<_>>()
+    };
+    for (ty, kind) in reg.tables[ti].types.iter_mut().zip(kinds) {
+        if let Some(k) = kind {
             // 0 (texte) domine, puis 2 (réel), puis 1 (entier)
-            let cur = t.types[i];
-            if k > cur || (k == 0 && cur != 0) {
-                t.types[i] = k;
+            if k > *ty || (k == 0 && *ty != 0) {
+                *ty = k;
             }
-        }
-    }
-    for c in &elem.children {
-        if !c.is_leaf() {
-            infer(reg, c);
         }
     }
 }
@@ -307,28 +359,30 @@ fn extract_row_values(cols: &[ColSpec], elem: &Node) -> Vec<SqlValue> {
 }
 
 /// Troisième passe : insertion des lignes
-fn insert(conn: &Connection, reg: &Registry, elem: &Node, parent_id: Option<i64>) -> Result<(), String> {
+fn insert(
+    conn: &Connection,
+    reg: &Registry,
+    insert_sqls: &[String],
+    elem: &Node,
+    parent_id: Option<i64>,
+) -> Result<(), String> {
     let ti = reg.map.get(&elem.tag).copied().unwrap();
     let t = &reg.tables[ti];
-    let mut names: Vec<String> = vec!["\"_parent_id\"".into()];
-    names.extend(t.cols.iter().map(|c| format!("\"{}\"", c.name)));
-    let sql = format!(
-        "INSERT INTO \"{}\" ({}) VALUES ({})",
-        t.name,
-        names.join(", "),
-        vec!["?"; names.len()].join(", ")
-    );
-
     let mut vals: Vec<SqlValue> = vec![parent_id.map(SqlValue::Integer).unwrap_or(SqlValue::Null)];
     vals.extend(extract_row_values(&t.cols, elem));
 
-    conn.execute(&sql, params_from_iter(vals.iter()))
-        .map_err(|e| format!("table {} : {e}", t.name))?;
+    {
+        let mut stmt = conn
+            .prepare_cached(&insert_sqls[ti])
+            .map_err(|e| format!("table {} : {e}", t.name))?;
+        stmt.execute(params_from_iter(vals.iter()))
+            .map_err(|e| format!("table {} : {e}", t.name))?;
+    }
     let id = conn.last_insert_rowid();
 
     for c in &elem.children {
         if !c.is_leaf() {
-            insert(conn, reg, c, Some(id))?;
+            insert(conn, reg, insert_sqls, c, Some(id))?;
         }
     }
     Ok(())
@@ -338,42 +392,82 @@ fn insert(conn: &Connection, reg: &Registry, elem: &Node, parent_id: Option<i64>
 /// Supprime les tables parasites créées par les anciennes versions de
 /// l'importeur (colonnes exactement _id, _parent_id, space — issue de
 /// l'attribut réservé xml:space traité à tort comme une colonne).
-fn drop_junk_tables(conn: &Connection) {
-    let mut stmt = match conn.prepare(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-    ) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let names: Vec<String> = match stmt.query_map([], |r| r.get::<_, String>(0)) {
-        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-        Err(_) => return,
-    };
+pub(crate) fn cleanup_junk_tables(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        .map_err(|e| e.to_string())?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
     drop(stmt);
     for name in names {
-        let mut stmt = match conn.prepare(&format!("PRAGMA table_info(\"{name}\")")) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let cols: Vec<String> = match stmt.query_map([], |r| r.get::<_, String>(1)) {
-            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-            Err(_) => continue,
-        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "PRAGMA table_info({})",
+                crate::db::quote_ident(&name)
+            ))
+            .map_err(|e| e.to_string())?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
         drop(stmt);
-        if cols == ["_id", "_parent_id", "space"] {
-            let _ = conn.execute(
-                &format!("DROP TABLE \"{}\"", name.replace('"', "\"\"")),
-                [],
-            );
+        let is_legacy_xml_space = cols == ["_id", "_parent_id", "space"];
+        let is_namespace_table = if cols == ["_id", "_parent_id", "xmlns"] {
+            let mut values_stmt = conn
+                .prepare(&format!(
+                    "SELECT DISTINCT {} FROM {}",
+                    crate::db::quote_ident("xmlns"),
+                    crate::db::quote_ident(&name)
+                ))
+                .map_err(|e| e.to_string())?;
+            let values = values_stmt
+                .query_map([], |row| row.get::<_, Option<String>>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            !values.is_empty()
+                && values
+                    .iter()
+                    .all(|value| value.as_deref().is_some_and(is_namespace_schema))
+        } else {
+            false
+        };
+        if is_legacy_xml_space || is_namespace_table {
+            conn.execute_batch(&format!("DROP TABLE {}", crate::db::quote_ident(&name)))
+                .map_err(|e| format!("Suppression de la table parasite « {name} » : {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn import_xml(conn: &Connection, content: &[u8]) -> Result<(Vec<String>, usize), String> {
+    // Réparer une base importée avec une ancienne version
+    cleanup_junk_tables(conn)?;
+    conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    let result = import_xml_in_transaction(conn, content);
+    match result {
+        Ok(imported) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(imported)
+        }
+        Err(error) => {
+            conn.execute_batch("ROLLBACK").map_err(|e| e.to_string())?;
+            Err(error)
         }
     }
 }
 
-pub fn import_xml(conn: &Connection, content: &[u8]) -> Result<(Vec<String>, usize), String> {
-    // Réparer une base importée avec une ancienne version
-    drop_junk_tables(conn);
-
-    let root = parse_xml(content)?;
+pub(crate) fn import_xml_in_transaction(
+    conn: &Connection,
+    content: &[u8],
+) -> Result<(Vec<String>, usize), String> {
+    let mut root = parse_xml(content)?;
+    strip_namespace_metadata(&mut root);
 
     // La racine devient une table seulement si elle porte des attributs,
     // du texte ou des enfants-feuilles ; sinon ses enfants complexes
@@ -397,18 +491,7 @@ pub fn import_xml(conn: &Connection, content: &[u8]) -> Result<(Vec<String>, usi
         return Err("Aucune donnée exploitable trouvée dans le fichier.".into());
     }
 
-    // 2. Inférence des types
-    if root_as_table {
-        infer(&mut reg, &root);
-    } else {
-        for c in &root.children {
-            if !c.is_leaf() {
-                infer(&mut reg, c);
-            }
-        }
-    }
-
-    // 3. Création des tables
+    // 2. Création des tables
     for t in &reg.tables {
         let mut decls = vec![
             "\"_id\" INTEGER PRIMARY KEY".to_string(),
@@ -418,38 +501,44 @@ pub fn import_xml(conn: &Connection, content: &[u8]) -> Result<(Vec<String>, usi
             decls.push(format!("\"{}\" {}", c.name, Registry::col_type_decl(*ty)));
         }
         conn.execute(
-            &format!("CREATE TABLE IF NOT EXISTS \"{}\" ({})", t.name, decls.join(", ")),
+            &format!(
+                "CREATE TABLE IF NOT EXISTS \"{}\" ({})",
+                t.name,
+                decls.join(", ")
+            ),
             [],
         )
         .map_err(|e| e.to_string())?;
     }
 
-    // 4. Insertion (transaction)
-    conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    let insert_sqls: Vec<String> = reg
+        .tables
+        .iter()
+        .map(|t| {
+            let mut names = vec!["\"_parent_id\"".to_string()];
+            names.extend(t.cols.iter().map(|c| format!("\"{}\"", c.name)));
+            format!(
+                "INSERT INTO \"{}\" ({}) VALUES ({})",
+                t.name,
+                names.join(", "),
+                vec!["?"; names.len()].join(", ")
+            )
+        })
+        .collect();
+
+    // 4. Insertion
     let mut count = 0usize;
-    let res = (|| -> Result<(), String> {
-        if root_as_table {
-            insert(conn, &reg, &root, None)?;
+    if root_as_table {
+        insert(conn, &reg, &insert_sqls, &root, None)?;
+        count += 1;
+    }
+    for c in &root.children {
+        if !c.is_leaf() {
+            insert(conn, &reg, &insert_sqls, c, None)?;
             count += 1;
         }
-        for c in &root.children {
-            if !c.is_leaf() {
-                insert(conn, &reg, c, None)?;
-                count += 1;
-            }
-        }
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-            Ok((reg.tables.iter().map(|t| t.name.clone()).collect(), count))
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
     }
+    Ok((reg.tables.iter().map(|t| t.name.clone()).collect(), count))
 }
 
 #[cfg(test)]
@@ -497,6 +586,38 @@ mod tests {
     }
 
     #[test]
+    fn test_type_inference_when_columns_appear_later() {
+        let db = mem_db();
+        let xml = b"<root><row><id>1</id></row><row><name>Alpha</name><id>2</id></row></root>";
+
+        import_xml(&db.conn, xml).unwrap();
+
+        let id_type: String = db
+            .conn
+            .query_row(
+                "SELECT type FROM pragma_table_info('row') WHERE name = 'id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let name_type: String = db
+            .conn
+            .query_row(
+                "SELECT type FROM pragma_table_info('row') WHERE name = 'name'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(id_type, "INTEGER");
+        assert_eq!(name_type, "TEXT");
+
+        let (res, _) = db
+            .run_sql("SELECT id, name FROM row ORDER BY _id", 100)
+            .unwrap();
+        assert_eq!(res.rows, vec![vec!["1", ""], vec!["2", "Alpha"]]);
+    }
+
+    #[test]
     fn test_repeated_leaves_and_attrs() {
         let db = mem_db();
         let xml = br#"<racine v="a"><item><tag>x</tag><tag>y</tag><n>3</n></item></racine>"#;
@@ -518,7 +639,22 @@ mod tests {
             .unwrap();
         // Une table légitime ne doit PAS être touchée
         db.conn
-            .execute("CREATE TABLE eleve (_id INTEGER, _parent_id INTEGER, nom TEXT)", [])
+            .execute(
+                "CREATE TABLE eleve (_id INTEGER, _parent_id INTEGER, nom TEXT)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "CREATE TABLE SgsDataExportDs (_id INTEGER PRIMARY KEY, _parent_id INTEGER, xmlns TEXT)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO SgsDataExportDs (xmlns) VALUES ('http://tempuri.org/SgsDataExportDs.xsd')",
+                [],
+            )
             .unwrap();
         import_xml(&db.conn, b"<r><eleve><nom>Test</nom></eleve></r>").unwrap();
         let (res, _) = db
@@ -526,7 +662,40 @@ mod tests {
             .unwrap();
         let tables: Vec<&str> = res.rows.iter().map(|r| r[0].as_str()).collect();
         assert!(!tables.contains(&"CIN"), "tables: {tables:?}");
+        assert!(!tables.contains(&"SgsDataExportDs"), "tables: {tables:?}");
         assert!(tables.contains(&"eleve"), "tables: {tables:?}");
+    }
+
+    #[test]
+    fn les_metadonnees_de_schema_xml_ne_deviennent_pas_des_colonnes() {
+        let db = mem_db();
+        let xml = br#"<DataSet>
+            <row><xmlns>http://tempuri.org/SgsDataExportDs.xsd</xmlns><name>Alpha</name></row>
+            <row><xmlns>http://tempuri.org/SgsDataExportDs.xsd</xmlns><name>Beta</name></row>
+        </DataSet>"#;
+
+        let (tables, _) = import_xml(&db.conn, xml).unwrap();
+        assert_eq!(tables, vec!["row"]);
+        assert_eq!(db.columns("row"), vec!["_id", "_parent_id", "name"]);
+
+        let (result, _) = db
+            .run_sql("SELECT name FROM row ORDER BY name", 10)
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec!["Alpha".to_string()], vec!["Beta".to_string()]]
+        );
+    }
+
+    #[test]
+    fn un_document_contenant_uniquement_des_metadonnees_xml_est_ignore() {
+        let db = mem_db();
+        let xml = br#"<DataSet>
+            <row><xmlns>http://tempuri.org/SgsDataExportDs.xsd</xmlns></row>
+        </DataSet>"#;
+
+        assert!(import_xml(&db.conn, xml).is_err());
+        assert!(db.columns("row").is_empty());
     }
 
     #[test]
@@ -557,18 +726,13 @@ mod tests {
         xml.extend_from_slice("École élémentaire".as_bytes());
         xml.extend_from_slice(b"</n></r>");
         // Réencode en latin-1
-        let latin: Vec<u8> = "École élémentaire"
-            .chars()
-            .map(|c| c as u8)
-            .collect();
+        let latin: Vec<u8> = "École élémentaire".chars().map(|c| c as u8).collect();
         let mut full = Vec::new();
         full.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r><n>");
         full.extend_from_slice(&latin);
         full.extend_from_slice(b"</n></r>");
         let _ = xml;
-        let (res, _) = db
-            .run_sql("SELECT 1", 10)
-            .unwrap();
+        let (res, _) = db.run_sql("SELECT 1", 10).unwrap();
         assert_eq!(res.rows[0][0], "1");
         let (_, _) = import_xml(&db.conn, &full).unwrap();
         let (res, _) = db.run_sql("SELECT n FROM r", 10).unwrap();

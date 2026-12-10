@@ -1,6 +1,6 @@
 //! Onglet « Importer ».
-use eframe::egui;
 use super::super::App;
+use eframe::egui;
 
 impl App {
     pub(crate) fn ui_import(&mut self, ui: &mut egui::Ui) {
@@ -9,17 +9,29 @@ impl App {
                 ui.add_space(60.0);
                 ui.heading("massar_xml");
                 ui.add_space(4.0);
-                ui.label("Importez vos fichiers XML dans une base locale, puis interrogez-les en SQL.");
+                ui.label(
+                    "Importez vos fichiers XML dans une base locale, puis interrogez-les en SQL.",
+                );
                 ui.add_space(24.0);
                 if ui
-                    .add(egui::Button::new(egui::RichText::new("Créer une base de données").size(17.0)).min_size(egui::vec2(280.0, 42.0)))
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Créer une base de données").size(17.0),
+                        )
+                        .min_size(egui::vec2(280.0, 42.0)),
+                    )
                     .clicked()
                 {
                     self.new_db();
                 }
                 ui.add_space(8.0);
                 if ui
-                    .add(egui::Button::new(egui::RichText::new("Ouvrir une base existante").size(17.0)).min_size(egui::vec2(280.0, 42.0)))
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Ouvrir une base existante").size(17.0),
+                        )
+                        .min_size(egui::vec2(280.0, 42.0)),
+                    )
                     .clicked()
                 {
                     self.open_db();

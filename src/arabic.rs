@@ -82,22 +82,22 @@ fn forms(c: char) -> Option<(u32, u32, u32, u32)> {
     let _ = join;
     // Si la lettre n'a qu'une forme (isolée=finale), initial/médial = 0
     Some(match c {
-        '\u{0621}' | '\u{0622}' | '\u{0623}' | '\u{0624}' | '\u{0625}' | '\u{0627}' | '\u{0629}'
-        | '\u{062F}' | '\u{0630}' | '\u{0631}' | '\u{0632}' | '\u{0648}' | '\u{0649}' => {
-            (base, base + 1, 0, 0)
-        }
+        '\u{0621}' | '\u{0622}' | '\u{0623}' | '\u{0624}' | '\u{0625}' | '\u{0627}'
+        | '\u{0629}' | '\u{062F}' | '\u{0630}' | '\u{0631}' | '\u{0632}' | '\u{0648}'
+        | '\u{0649}' => (base, base + 1, 0, 0),
         _ => (base, base + 1, base + 2, base + 3),
     })
 }
 
 fn join_class(c: char) -> Join {
     match c {
-        '\u{0621}' | '\u{0622}' | '\u{0623}' | '\u{0624}' | '\u{0625}' | '\u{0627}' | '\u{0629}'
-        | '\u{062F}' | '\u{0630}' | '\u{0631}' | '\u{0632}' | '\u{0648}' | '\u{0649}' => Join::Right,
-        '\u{0626}' | '\u{0628}' | '\u{062A}' | '\u{062B}' | '\u{062C}' | '\u{062D}' | '\u{062E}'
-        | '\u{0633}' | '\u{0634}' | '\u{0635}' | '\u{0636}' | '\u{0637}' | '\u{0638}'
-        | '\u{0639}' | '\u{063A}' | '\u{0641}' | '\u{0642}' | '\u{0643}' | '\u{0644}'
-        | '\u{0645}' | '\u{0646}' | '\u{0647}' | '\u{064A}' => Join::Dual,
+        '\u{0621}' | '\u{0622}' | '\u{0623}' | '\u{0624}' | '\u{0625}' | '\u{0627}'
+        | '\u{0629}' | '\u{062F}' | '\u{0630}' | '\u{0631}' | '\u{0632}' | '\u{0648}'
+        | '\u{0649}' => Join::Right,
+        '\u{0626}' | '\u{0628}' | '\u{062A}' | '\u{062B}' | '\u{062C}' | '\u{062D}'
+        | '\u{062E}' | '\u{0633}' | '\u{0634}' | '\u{0635}' | '\u{0636}' | '\u{0637}'
+        | '\u{0638}' | '\u{0639}' | '\u{063A}' | '\u{0641}' | '\u{0642}' | '\u{0643}'
+        | '\u{0644}' | '\u{0645}' | '\u{0646}' | '\u{0647}' | '\u{064A}' => Join::Dual,
         '\u{0679}' | '\u{067E}' | '\u{0686}' | '\u{06A9}' | '\u{06AF}' | '\u{06CC}' => Join::Dual,
         _ => Join::Non,
     }
@@ -112,13 +112,43 @@ fn shape_run(text: &str) -> String {
     while i < n {
         let c = chars[i];
         // Ligature lam + alef
-        if c == '\u{0644}' && i + 1 < n && matches!(chars[i + 1], '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0627}') {
+        if c == '\u{0644}'
+            && i + 1 < n
+            && matches!(
+                chars[i + 1],
+                '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0627}'
+            )
+        {
             let prev_connect = i > 0 && join_class(chars[i - 1]) == Join::Dual;
             let lig = match chars[i + 1] {
-                '\u{0622}' => if prev_connect { 0xFEF6 } else { 0xFEF5 },
-                '\u{0623}' => if prev_connect { 0xFEF8 } else { 0xFEF7 },
-                '\u{0625}' => if prev_connect { 0xFEFA } else { 0xFEF9 },
-                _ => if prev_connect { 0xFEFC } else { 0xFEFB },
+                '\u{0622}' => {
+                    if prev_connect {
+                        0xFEF6
+                    } else {
+                        0xFEF5
+                    }
+                }
+                '\u{0623}' => {
+                    if prev_connect {
+                        0xFEF8
+                    } else {
+                        0xFEF7
+                    }
+                }
+                '\u{0625}' => {
+                    if prev_connect {
+                        0xFEFA
+                    } else {
+                        0xFEF9
+                    }
+                }
+                _ => {
+                    if prev_connect {
+                        0xFEFC
+                    } else {
+                        0xFEFB
+                    }
+                }
             };
             out.push(char::from_u32(lig).unwrap_or('\u{FEFB}'));
             i += 2;
@@ -177,8 +207,7 @@ pub fn shaped(s: &str) -> String {
     }
     // Déjà mis en forme (formes de présentation présentes) : ne rien refaire,
     // l'opération doit être idempotente.
-    if s
-        .chars()
+    if s.chars()
         .any(|c| matches!(c as u32, 0xFB50..=0xFDFF | 0xFE70..=0xFEFF))
     {
         return s.to_string();
@@ -186,7 +215,7 @@ pub fn shaped(s: &str) -> String {
     // Découpage en segments : arabe / autre. Les espaces restent attachées
     // au segment précédent.
     let mut segs: Vec<(bool, String)> = Vec::new(); // (contient de l'arabe, texte)
-    // Direction de base : celle du premier caractère fort
+                                                    // Direction de base : celle du premier caractère fort
     let base_rtl = s
         .chars()
         .find(|c| is_arabic_char(*c) || c.is_ascii_alphabetic())
@@ -263,10 +292,17 @@ fn idempotent_et_parentheses() {
     let s = "آسفي (البابية)";
     let once = shaped(s);
     // Idempotent : remettre en forme un texte déjà formé ne le change pas
-    assert_eq!(shaped(&once), once, "shaped doit être idempotent : {once:?}");
+    assert_eq!(
+        shaped(&once),
+        once,
+        "shaped doit être idempotent : {once:?}"
+    );
     // Les parenthèses collent au mot : pas d'espace entre « ( » et le mot
     let once_nospace: String = once.chars().filter(|c| !c.is_whitespace()).collect();
     let left = once_nospace.chars().next().unwrap();
     assert!(left == '(' || left == ')' || left == '\u{FE93}', "{once:?}");
-    assert!(!once_nospace.contains("(\u{FE8D}"), "parenthèse collée attendue : {once:?}");
+    assert!(
+        !once_nospace.contains("(\u{FE8D}"),
+        "parenthèse collée attendue : {once:?}"
+    );
 }
